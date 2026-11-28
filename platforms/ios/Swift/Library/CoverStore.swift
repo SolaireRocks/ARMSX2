@@ -3,13 +3,14 @@
 
 import Foundation
 import ImageIO
+import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
 
 struct CoverGameInfo: Sendable {
     let name: String
     let fileURL: URL?
-    let metadata: [String: String]
+    let metadata: [ARMSX2GameLibraryKey: String]
     let hasCover: Bool
 }
 
@@ -60,6 +61,38 @@ final class CoverStore {
 
     private init() {}
 
+    /// True when the photo became the game's cover, so the caller reloads the library.
+    func importCoverPhoto(_ photoItem: PhotosPickerItem, forGameNamed gameName: String) async -> Bool {
+        do {
+            guard let data = try await photoItem.loadTransferable(type: Data.self) else {
+                lastCoverMessage = "The selected photo could not be loaded."
+                showCoverAlert = true
+                return false
+            }
+            importCoverData(data, forGameNamed: gameName)
+            return true
+        } catch {
+            lastCoverMessage = "Cover import failed: \(error.localizedDescription)"
+            showCoverAlert = true
+            return false
+        }
+    }
+
+    /// True when the library has games whose missing covers should download now.
+    func saveCoverURLTemplate(_ draft: String, libraryIsEmpty: Bool) -> Bool {
+        coverURLTemplate = draft
+        guard libraryIsEmpty else { return true }
+        lastCoverMessage = "Cover URL template saved."
+        showCoverAlert = true
+        return false
+    }
+
+    func resetCoverURLTemplate() {
+        coverURLTemplate = Self.defaultCoverURLTemplate
+        lastCoverMessage = "Cover URL template reset to the ARMSX2 Android default."
+        showCoverAlert = true
+    }
+
     var primaryCoverDirectory: URL {
         let docs = URL.documentsDirectory
         let dir = docs.appendingPathComponent("armsx2_covers", isDirectory: true)
@@ -67,7 +100,7 @@ final class CoverStore {
         return dir
     }
 
-    func coverURL(forGameName gameName: String, gamePath: URL?, metadata: [String: String]) -> URL? {
+    func coverURL(forGameName gameName: String, gamePath: URL?, metadata: [ARMSX2GameLibraryKey: String]) -> URL? {
         let candidates = coverBaseCandidates(forGameName: gameName, metadata: metadata)
         for dir in coverSearchDirectories(gamePath: gamePath) {
             if let url = findCover(in: dir, matching: candidates) {
@@ -104,7 +137,7 @@ final class CoverStore {
     func coverURL(
         forGameName gameName: String,
         gamePath: URL?,
-        metadata: [String: String],
+        metadata: [ARMSX2GameLibraryKey: String],
         using index: CoverLibraryLookupIndex
     ) -> URL? {
         let candidates = coverBaseCandidates(
@@ -158,7 +191,7 @@ final class CoverStore {
         var attempted = Set<String>()
 
         for game in games {
-			guard !Task.isCancelled else { break }
+            guard !Task.isCancelled else { break }
             if game.hasCover || coverURL(forGameName: game.name, gamePath: game.fileURL, metadata: game.metadata) != nil {
                 skipped += 1
                 continue
@@ -172,7 +205,7 @@ final class CoverStore {
 
             var didDownload = false
             for url in candidates where attempted.insert(url.absoluteString).inserted {
-				guard !Task.isCancelled else { break }
+                guard !Task.isCancelled else { break }
                 if await downloadCover(from: url, forGameName: game.name, metadata: game.metadata) {
                     downloaded += 1
                     didDownload = true
@@ -321,13 +354,13 @@ final class CoverStore {
         URL(fileURLWithPath: gameName).deletingPathExtension().lastPathComponent
     }
 
-    func buildCoverCandidateURLs(forGameName gameName: String, metadata: [String: String], template: String? = nil) -> [URL] {
+    func buildCoverCandidateURLs(forGameName gameName: String, metadata: [ARMSX2GameLibraryKey: String], template: String? = nil) -> [URL] {
         let template = (template ?? coverURLTemplate).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !template.isEmpty else { return [] }
 
         let fileBase = displayName(forGameName: gameName)
-        let title = metadata["title"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let serial = metadata["serial"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = metadata[.title]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let serial = metadata[.serial]?.trimmingCharacters(in: .whitespacesAndNewlines)
         var rawURLs: [String] = []
 
         if template.contains("${serial}") {
@@ -418,16 +451,16 @@ final class CoverStore {
         return nil
     }
 
-    private func coverBaseCandidates(forGameName gameName: String, metadata: [String: String]) -> [String] {
+    private func coverBaseCandidates(forGameName gameName: String, metadata: [ARMSX2GameLibraryKey: String]) -> [String] {
         let fileName = URL(fileURLWithPath: gameName).lastPathComponent
         let stem = URL(fileURLWithPath: fileName).deletingPathExtension().lastPathComponent
         let nestedStem = nestedDiscStem(from: stem)
         var raw: [String] = [stem, fileName]
 
-        if let serial = metadata["serial"], !serial.isEmpty {
+        if let serial = metadata[.serial], !serial.isEmpty {
             raw.append(serial)
         }
-        if let title = metadata["title"], !title.isEmpty {
+        if let title = metadata[.title], !title.isEmpty {
             raw.append(title)
         }
         if let nestedStem, nestedStem != stem {
@@ -457,7 +490,7 @@ final class CoverStore {
         return result
     }
 
-    private func downloadCover(from remoteURL: URL, forGameName gameName: String, metadata: [String: String]) async -> Bool {
+    private func downloadCover(from remoteURL: URL, forGameName gameName: String, metadata: [ARMSX2GameLibraryKey: String]) async -> Bool {
         do {
             var request = URLRequest(url: remoteURL)
             request.timeoutInterval = 8
@@ -489,14 +522,14 @@ final class CoverStore {
         }
     }
 
-    private func preferredDownloadedCoverBaseName(forGameName gameName: String, metadata: [String: String]) -> String {
-        if let serial = metadata["serial"], !serial.isEmpty {
+    private func preferredDownloadedCoverBaseName(forGameName gameName: String, metadata: [ARMSX2GameLibraryKey: String]) -> String {
+        if let serial = metadata[.serial], !serial.isEmpty {
             let sanitized = sanitizedCoverComponent(serial)
             if !sanitized.isEmpty {
                 return sanitized
             }
         }
-        if let title = metadata["title"], !title.isEmpty {
+        if let title = metadata[.title], !title.isEmpty {
             let sanitized = sanitizedCoverComponent(title)
             if !sanitized.isEmpty {
                 return sanitized

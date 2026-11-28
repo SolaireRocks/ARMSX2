@@ -15,16 +15,15 @@ extension EnvironmentValues {
     }
 }
 
-/// Keeps every app-owned overlay on the exact same Regular/Clear glass choice
-/// as the Quick Menu. Geometry and interaction remain local to each surface;
-/// only the material style comes from the shared persisted preference.
+/// Puts every app-owned overlay on the Quick Menu's Regular or Clear glass. Only the material
+/// is shared; geometry and interaction stay with each surface.
 private struct QuickMenuLiquidGlassConfigurationModifier: ViewModifier {
     @State private var settings = SettingsStore.shared
 
     func body(content: Content) -> some View {
         content.environment(
             \.clearLiquidGlassUIEnabled,
-            settings.clearLiquidGlassUIQuickMenu
+            settings.appearance.clearLiquidGlassUIQuickMenu
         )
     }
 }
@@ -34,9 +33,7 @@ extension View {
         modifier(QuickMenuLiquidGlassConfigurationModifier())
     }
 
-    /// Temporarily selects the lightweight live-wallpaper renderer while a
-    /// dense foreground editor is mounted, without changing the persisted
-    /// Original Full Quality preference.
+    /// The lightweight renderer while a dense editor is mounted, leaving the saved quality alone.
     func lightweightLiveWallpaperWhilePresented() -> some View {
         modifier(LightweightLiveWallpaperPresentationModifier())
     }
@@ -165,10 +162,8 @@ private struct DynamicBackgroundStyleLayer: Identifiable {
     var opacity: Double
 }
 
-/// Crossfades every live-wallpaper engine without blending their geometry.
-/// Keeping each renderer independent prevents ribbons, towers, particles,
-/// face buttons, and other unrelated scenes from sliding between coordinate
-/// systems while a Theme Preset changes.
+/// Crossfades every live-wallpaper engine without blending their geometry, so unrelated scenes
+/// never slide between coordinate systems while a Theme Preset changes.
 private struct DynamicBackgroundStyleCrossfadeView: View {
     let style: DynamicBackgroundStyle
     let theme: DynamicBackgroundTheme
@@ -215,9 +210,8 @@ private struct DynamicBackgroundStyleCrossfadeView: View {
                         allowsMainMenuThermalFallback:
                             allowsMainMenuThermalFallback
                     )
-                    // Removing the outgoing renderer must never change the
-                    // incoming camera's proposed viewport. Crystal therefore
-                    // keeps one fixed projection throughout the entire fade.
+                    // Removing the outgoing renderer must not move the incoming
+                    // camera's viewport, so Crystal keeps one projection all fade.
                     .frame(
                         width: geometry.size.width,
                         height: geometry.size.height
@@ -335,10 +329,8 @@ private struct DynamicBackgroundStyleCrossfadeView: View {
 
 }
 
-/// Applies the same frame-rate and render-resolution configuration to every
-/// place that presents a dynamic background, including the full-screen editor
-/// preview. Keeping this wrapper shared prevents previews from silently using
-/// the environment defaults instead of the user's selected resolution.
+/// Every dynamic background, editor preview included, goes through here so none of them falls
+/// back to the environment's frame rate and resolution instead of the user's.
 struct ResolutionAwareDynamicBackgroundContentView: View {
     let style: DynamicBackgroundStyle
     let theme: DynamicBackgroundTheme
@@ -354,9 +346,8 @@ struct ResolutionAwareDynamicBackgroundContentView: View {
         )
         DynamicBackgroundContentView(style: style, theme: theme)
             .environment(\.uiFrameRateConfiguration, configuration)
-            // Canvas and Metal surfaces can retain their previous backing
-            // allocation when only an environment value changes. A resolution
-            // identity recreates them without changing full-screen geometry.
+            // Canvas and Metal keep their old backing when only an environment
+            // value changes; a resolution identity recreates them.
             .id(
                 "\(style.id)-\(configuration.dynamicWallpaperResolution.rawValue)"
                     + "-face:\(configuration.dynamicFaceButtonResolution.rawValue)"
@@ -588,353 +579,6 @@ private extension DynamicBackgroundTheme {
     }
 }
 
-struct DynamicBackgroundAppearanceSections: View {
-    @State private var settings = SettingsStore.shared
-    @State private var frameRates = UIFrameRateSettings.shared
-    @Binding var preferences: DynamicAppearancePreferences
-    let showPaletteEditor: () -> Void
-
-    var body: some View {
-        Section {
-            // Like the other appearance controls, this marks the choice as the player's,
-            // so the automatic no-JIT theme leaves it alone.
-            Toggle(isOn: Binding(
-                get: { settings.dynamicBackgroundsEnabled },
-                set: { enabled in
-                    settings.beginCustomThemeEditing()
-                    settings.dynamicBackgroundsEnabled = enabled
-                }
-            )) {
-                Label(
-                    settings.localized("Use Dynamic Background"),
-                    systemImage: settings.dynamicBackgroundsEnabled ? "waveform.path" : "waveform.path.badge.minus"
-                )
-            }
-            .appearanceControllerListRow(
-                "settings.appearance.dynamic-background"
-            )
-
-            Toggle(
-                settings.localized(
-                    "Use Original Full Quality Live Wallpapers"
-                ),
-                isOn: $frameRates.usesOriginalFullQualityLiveWallpapers
-            )
-            .appearanceControllerListRow(
-                "settings.appearance.original-full-quality-live-wallpapers"
-            )
-
-            Toggle(
-                settings.localized(
-                    "Use Lightweight Quality On Hot Temperature"
-                ),
-                isOn: $frameRates.usesLightweightQualityOnHotTemperature
-            )
-            .appearanceControllerListRow(
-                "settings.appearance.lightweight-quality-hot-temperature"
-            )
-            .disabled(!frameRates.usesOriginalFullQualityLiveWallpapers)
-            .opacity(
-                frameRates.usesOriginalFullQualityLiveWallpapers ? 1 : 0.5
-            )
-
-            Picker(
-                settings.localized("Live Wallpaper Resolution"),
-                selection: $frameRates.dynamicWallpaperResolution
-            ) {
-                ForEach(DynamicWallpaperResolution.allCases) { resolution in
-                    Text(
-                        settings.localized(
-                            frameRates.wallpaperResolutionTitle(resolution)
-                        )
-                    )
-                    .tag(resolution)
-                }
-            }
-            .pickerStyle(.menu)
-            .controllerAccessibilityOptionsPickerTarget(
-                id: nil,
-                label: settings.localized("Live Wallpaper Resolution"),
-                selection: $frameRates.dynamicWallpaperResolution,
-                options: DynamicWallpaperResolution.allCases.map {
-                    (
-                        id: $0,
-                        title: settings.localized(
-                            frameRates.wallpaperResolutionTitle($0)
-                        )
-                    )
-                }
-            )
-            .appearanceControllerListRow(
-                "settings.appearance.dynamic-wallpaper-resolution"
-            )
-            .disabled(frameRates.usesOriginalFullQualityLiveWallpapers)
-            .opacity(
-                frameRates.usesOriginalFullQualityLiveWallpapers ? 0.5 : 1
-            )
-
-            Picker(
-                settings.localized("Face Button Resolution"),
-                selection: $frameRates.dynamicFaceButtonResolution
-            ) {
-                ForEach(DynamicWallpaperResolution.allCases) { resolution in
-                    Text(
-                        settings.localized(
-                            frameRates.wallpaperResolutionTitle(resolution)
-                        )
-                    )
-                    .tag(resolution)
-                }
-            }
-            .pickerStyle(.menu)
-            .controllerAccessibilityOptionsPickerTarget(
-                id: nil,
-                label: settings.localized("Face Button Resolution"),
-                selection: $frameRates.dynamicFaceButtonResolution,
-                options: DynamicWallpaperResolution.allCases.map {
-                    (
-                        id: $0,
-                        title: settings.localized(
-                            frameRates.wallpaperResolutionTitle($0)
-                        )
-                    )
-                }
-            )
-            .appearanceControllerListRow(
-                "settings.appearance.dynamic-face-button-resolution"
-            )
-            .disabled(frameRates.usesOriginalFullQualityLiveWallpapers)
-            .opacity(
-                frameRates.usesOriginalFullQualityLiveWallpapers ? 0.5 : 1
-            )
-
-            DynamicBackgroundDensityRow(
-                title: settings.localized("Face Button Amount Percentage"),
-                value: $frameRates.dynamicFaceButtonAmount,
-                range: UIFrameRateSettings.dynamicFaceButtonAmountRange,
-                systemImage: "gamecontroller.fill"
-            )
-            .appearanceControllerListRow(
-                "settings.appearance.dynamic-face-button-amount"
-            )
-            .disabled(frameRates.usesOriginalFullQualityLiveWallpapers)
-            .opacity(
-                frameRates.usesOriginalFullQualityLiveWallpapers ? 0.5 : 1
-            )
-
-            DynamicBackgroundDensityRow(
-                title: settings.localized("Particle Amount"),
-                value: $frameRates.dynamicParticleAmount,
-                range: UIFrameRateSettings.dynamicParticleAmountRange,
-                systemImage: "sparkles"
-            )
-            .appearanceControllerListRow(
-                "settings.appearance.dynamic-particle-amount"
-            )
-            .disabled(frameRates.usesOriginalFullQualityLiveWallpapers)
-            .opacity(
-                frameRates.usesOriginalFullQualityLiveWallpapers ? 0.5 : 1
-            )
-
-            HStack(spacing: 8) {
-                Picker(
-                    settings.localized("Background Style"),
-                    selection: styleBinding
-                ) {
-                    ForEach(DynamicBackgroundStyle.allCases) { style in
-                        Label(
-                            settings.localized(style.title),
-                            systemImage: style.systemImage
-                        )
-                        .tag(style)
-                    }
-                }
-                .pickerStyle(.menu)
-                .buttonStyle(.plain)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                SettingsValueStepButtons(
-                    previousAccessibilityLabel: settings.localized(
-                        "Previous Background Style"
-                    ),
-                    nextAccessibilityLabel: settings.localized(
-                        "Next Background Style"
-                    ),
-                    canSelectPrevious: canSelectPreviousStyle,
-                    canSelectNext: canSelectNextStyle,
-                    selectPrevious: { moveStyle(by: -1) },
-                    selectNext: { moveStyle(by: 1) }
-                )
-            }
-            .controllerAccessibilityOptionsPickerTarget(
-                id: nil,
-                label: settings.localized("Background Style"),
-                selection: styleBinding,
-                options: DynamicBackgroundStyle.allCases.map {
-                    (id: $0, title: settings.localized($0.title))
-                }
-            )
-            .appearanceControllerListRow(
-                "settings.appearance.background-style"
-            )
-        } header: {
-            Text(settings.localized("Dynamic Backgrounds"))
-        } footer: {
-            if frameRates.usesOriginalFullQualityLiveWallpapers {
-                Text(
-                    settings.localized(
-                        frameRates.usesLightweightQualityOnHotTemperature
-                            ? "Original Full Quality uses native resolution, full geometry and effect density. During serious or critical thermal pressure, the main screen temporarily uses the lightweight resolution and effect settings until the device cools."
-                            : "Original Full Quality uses native resolution, full geometry and effect density, and the original presentation cadence. Performance limiters are temporarily disabled while this mode is active."
-                    )
-                )
-            } else {
-                Text(settings.localized("Live Wallpaper Resolution changes backing resolution and structural detail without changing full-screen framing. Particle Amount and Face Button Amount independently control animated object counts."))
-            }
-        }
-
-        Section {
-            Button(action: showPaletteEditor) {
-                HStack {
-                    Label(settings.localized("Colours & Effects"), systemImage: "paintpalette.fill")
-                    Spacer()
-                    Text(paletteSummary)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.tertiary)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .controllerAccessibilityActionTarget(
-                id: nil,
-                label: settings.localized("Colours & Effects"),
-                action: showPaletteEditor
-            )
-            .appearanceControllerListRow(
-                "settings.appearance.colours-effects"
-            )
-        } footer: {
-            Text(settings.localized("Personalize colours, ribbons, particles, motion, and each background's advanced controls."))
-        }
-    }
-
-    private var styleBinding: Binding<DynamicBackgroundStyle> {
-        Binding(
-            get: { preferences.dynamicBackground },
-            set: { style in
-                selectStyle(style)
-            }
-        )
-    }
-
-    private var paletteSummary: String {
-        return "\(preferences.sharedPalette.title) · \(preferences.ribbonPalette.title)"
-    }
-
-    private var selectedStyleIndex: Int? {
-        DynamicBackgroundStyle.allCases.firstIndex(
-            of: preferences.dynamicBackground
-        )
-    }
-
-    private var canSelectPreviousStyle: Bool {
-        guard let selectedStyleIndex else { return false }
-        return selectedStyleIndex > DynamicBackgroundStyle.allCases.startIndex
-    }
-
-    private var canSelectNextStyle: Bool {
-        guard let selectedStyleIndex else { return false }
-        return selectedStyleIndex
-            < DynamicBackgroundStyle.allCases.index(
-                before: DynamicBackgroundStyle.allCases.endIndex
-            )
-    }
-
-    private func moveStyle(by offset: Int) {
-        guard let selectedStyleIndex else { return }
-        let styles = DynamicBackgroundStyle.allCases
-        let nextIndex = min(
-            max(selectedStyleIndex + offset, styles.startIndex),
-            styles.index(before: styles.endIndex)
-        )
-        guard nextIndex != selectedStyleIndex else { return }
-        selectStyle(styles[nextIndex])
-    }
-
-    private func selectStyle(_ style: DynamicBackgroundStyle) {
-        guard style != preferences.dynamicBackground else { return }
-        settings.beginCustomThemeEditing()
-
-        if style == .playStation3XMBByMart,
-           !preferences.hasSelectedPlayStation3XMBByMart {
-            if !preferences.isPlayStation3XMBPresetExplicit {
-                preferences.particleSettings.playStation3XMB.gradientPreset = .theme
-            }
-            preferences.hasSelectedPlayStation3XMBByMart = true
-        }
-
-        preferences.dynamicBackground = style
-        settings.dynamicAppearancePreferences = preferences
-        UISelectionFeedbackGenerator().selectionChanged()
-    }
-
-}
-
-private struct DynamicBackgroundDensityRow: View {
-    let title: String
-    @Binding var value: Double
-    var range = UIFrameRateSettings.dynamicParticleAmountRange
-    var systemImage = "circle.grid.3x3.fill"
-
-    private var displayedValue: String {
-        "\(Int((value * 100).rounded()))%"
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
-                Label(title, systemImage: systemImage)
-                Spacer(minLength: 12)
-                Text(displayedValue)
-                    .font(.callout.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
-
-            Slider(
-                value: $value,
-                in: range,
-                step: 0.05
-            )
-        }
-        .contentShape(Rectangle())
-        .controllerAccessibilityAdjustableTarget(
-            id: nil,
-            label: title,
-            value: displayedValue,
-            onActivate: increment,
-            onIncrement: increment,
-            onDecrement: decrement
-        )
-    }
-
-    private func increment() {
-        value = min(
-            range.upperBound,
-            value + 0.05
-        )
-    }
-
-    private func decrement() {
-        value = max(
-            range.lowerBound,
-            value - 0.05
-        )
-    }
-}
-
 extension View {
     func glassSurface(
         tint: Color? = nil,
@@ -985,9 +629,8 @@ private struct DynamicBackgroundGlassSurfaceModifier: ViewModifier {
     private func surface(_ content: Content, in shape: some Shape) -> some View {
         let usesClearGlass = clear && (forceClear || clearLiquidGlassUIEnabled)
         if !isEnabled {
-            // Glass is a compositor effect, not layout. Far-offscreen lazy
-            // content can keep its exact measured card geometry without
-            // retaining a live backdrop sampler.
+            // Glass is a compositor effect, not layout, so offscreen lazy content
+            // keeps its card geometry without a live backdrop sampler.
             content
         } else if #available(iOS 26.0, *) {
             let glass = usesClearGlass

@@ -10,7 +10,7 @@ let gameplaySurfaceTapNotification = Notification.Name("ARMSX2iOSGameplaySurface
 
 struct VirtualControllerView: View {
     @State private var settings = SettingsStore.shared
-    @State private var dynamicSettings = DynamicThumbstickSettings.shared
+    @State private var dynamicSettings = SettingsStore.shared.dynamicThumbsticks
     @State private var skinLibrary = VPadSkinLibraryStore.shared
     @State private var layout = PadLayoutStore.shared
     @State private var swipeInput = SwipeCameraInputDriver()
@@ -33,7 +33,7 @@ struct VirtualControllerView: View {
     }
 
     private var analogStickScale: CGFloat {
-        CGFloat(SettingsStore.clampedAnalogStickScale(settings.analogStickScale))
+        CGFloat(SettingsStore.clampedAnalogStickScale(settings.controller.analogStickScale))
     }
 
     private var effectiveSkinDescriptor: VPadSkinDescriptor {
@@ -41,33 +41,6 @@ struct VirtualControllerView: View {
     }
 
     // MARK: - Manifest v2 runtime rendering
-
-    // Uniform transform from the manifest mapping size to the controller canvas.
-    private struct V2CanvasTransform {
-        let originX: CGFloat
-        let originY: CGFloat
-        let scaleX: CGFloat
-        let scaleY: CGFloat
-
-        func rect(_ frame: NormalizedFrame) -> CGRect {
-            CGRect(
-                x: originX + frame.x * scaleX,
-                y: originY + frame.y * scaleY,
-                width: frame.width * scaleX,
-                height: frame.height * scaleY
-            )
-        }
-    }
-
-    private func v2Transform(mappingWidth: CGFloat, mappingHeight: CGFloat, canvasW: CGFloat, canvasH: CGFloat) -> V2CanvasTransform {
-        let fitsDeck = fitScale != nil && !isLandscape
-        let scale = fitsDeck
-            ? min(canvasW / mappingWidth, canvasH / mappingHeight)
-            : max(canvasW / mappingWidth, canvasH / mappingHeight)
-        let sx = mappingWidth * scale
-        let sy = mappingHeight * scale
-        return V2CanvasTransform(originX: (canvasW - sx) / 2, originY: (canvasH - sy) / 2, scaleX: sx, scaleY: sy)
-    }
 
     private var v2AssetsDirectory: URL? {
         let descriptor = effectiveSkinDescriptor
@@ -79,153 +52,20 @@ struct VirtualControllerView: View {
         "\(effectiveSkinDescriptor.id)|\(isLandscape ? "l" : "p")|\(largeLayout ? "L" : "c")"
     }
 
-    private func v2VisualRect(_ control: SkinManifestRuntimeLayout.Control, transform: V2CanvasTransform) -> CGRect {
-        transform.rect(control.visualFrame)
-    }
-
-    private func v2HitRect(_ control: SkinManifestRuntimeLayout.Control, transform: V2CanvasTransform) -> CGRect {
-        let visual = v2VisualRect(control, transform: transform)
-        let insets = control.hitInsets
-        return CGRect(
-            x: visual.minX - insets.left * transform.scaleX,
-            y: visual.minY - insets.top * transform.scaleY,
-            width: visual.width + (insets.left + insets.right) * transform.scaleX,
-            height: visual.height + (insets.top + insets.bottom) * transform.scaleY
-        )
-    }
-
-    @ViewBuilder
     private func v2ControllerOverlay(layout: SkinManifestRuntimeLayout, assetsDirectory: URL, descriptor: VPadSkinDescriptor, w: CGFloat, h: CGFloat) -> some View {
-        let transform = v2Transform(mappingWidth: layout.mappingWidth, mappingHeight: layout.mappingHeight, canvasW: w, canvasH: h)
-        ZStack {
-            if let backgroundPath = layout.backgroundAssetPath,
-               let backgroundImage = SkinManifestRuntimeLayout.image(forRelativePath: backgroundPath, in: assetsDirectory) {
-                Image(uiImage: backgroundImage)
-                    .resizable()
-                    .interpolation(.high)
-                    .antialiased(true)
-                    .scaledToFill()
-                    .frame(width: transform.scaleX, height: transform.scaleY)
-                    .clipped()
-                    .allowsHitTesting(false)
-            }
-
-            dynamicInputZones(w: w, h: h)
-
-            ForEach(layout.controls) { control in
-                v2ControlView(control, transform: transform, assetsDirectory: assetsDirectory, descriptor: descriptor)
-            }
-
-            if layout.debug {
-                ForEach(layout.controls) { control in
-                    let hit = v2HitRect(control, transform: transform)
-                    Rectangle()
-                        .stroke(.yellow.opacity(0.5), lineWidth: 1)
-                        .frame(width: hit.width, height: hit.height)
-                        .position(x: hit.midX, y: hit.midY)
-                        .allowsHitTesting(false)
-                }
-            }
-        }
-        .frame(width: w, height: h)
-        .clipped()
-    }
-
-    @ViewBuilder
-    private func v2ControlView(_ control: SkinManifestRuntimeLayout.Control, transform: V2CanvasTransform, assetsDirectory: URL, descriptor: VPadSkinDescriptor) -> some View {
-        let visual = v2VisualRect(control, transform: transform)
-        let hit = v2HitRect(control, transform: transform)
-        let knobSize: CGSize? = {
-            if let kw = control.knobWidth, let kh = control.knobHeight {
-                CGSize(width: kw * transform.scaleX, height: kh * transform.scaleY)
-            } else {
-                nil
-            }
-        }()
-        switch control.placement {
-        case .inert:
-            EmptyView()
-        case .button(let button):
-            SkinManifestButtonView(
-                button: button,
-                visualRect: visual,
-                hitRect: hit,
-                normalPath: control.normalAssetPath,
-                pressedPath: control.pressedAssetPath,
-                assetsDirectory: assetsDirectory,
-                descriptor: descriptor
-            )
-        case .dpad:
-            v2DPadView(visualRect: visual, hitRect: hit, normalPath: control.normalAssetPath, pressedPath: control.pressedAssetPath, directional: control.directional, assetsDirectory: assetsDirectory)
-        case .thumbstick(let side, _):
-            if dynamicSettings.legacyThumbsticks && !(side == .right && dynamicSettings.swipeCamera) {
-                v2StickView(visualRect: visual, captureDiameter: min(hit.width, hit.height), normalPath: control.normalAssetPath, knobPath: control.knobAssetPath, knobSize: knobSize, assetsDirectory: assetsDirectory, side: side)
-                    .id(inputSessionGeneration)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func v2DPadView(visualRect: CGRect, hitRect: CGRect, normalPath: String?, pressedPath: String?, directional: SkinManifestRuntimeLayout.DirectionalAssetPaths?, assetsDirectory: URL) -> some View {
-        let minDimension = min(visualRect.width, visualRect.height)
-        let halfStep = minDimension * 0.29
-        let arrowSize = minDimension * 0.42
-        let centroid = CGPoint(x: visualRect.midX, y: visualRect.midY)
-        let faces: [CompositeDPadFaceInfo] = [
-            .init(button: .up, label: "\u{25b2}", center: CGPoint(x: centroid.x, y: centroid.y - halfStep), baseSize: arrowSize, visibleScaleX: 1, visibleScaleY: 1, hitScaleX: 1, hitScaleY: 1),
-            .init(button: .down, label: "\u{25bc}", center: CGPoint(x: centroid.x, y: centroid.y + halfStep), baseSize: arrowSize, visibleScaleX: 1, visibleScaleY: 1, hitScaleX: 1, hitScaleY: 1),
-            .init(button: .left, label: "\u{25c0}", center: CGPoint(x: centroid.x - halfStep, y: centroid.y), baseSize: arrowSize, visibleScaleX: 1, visibleScaleY: 1, hitScaleX: 1, hitScaleY: 1),
-            .init(button: .right, label: "\u{25b6}", center: CGPoint(x: centroid.x + halfStep, y: centroid.y), baseSize: arrowSize, visibleScaleX: 1, visibleScaleY: 1, hitScaleX: 1, hitScaleY: 1)
-        ]
-        let captureDiameter = max(min(hitRect.width, hitRect.height), minDimension)
-        let deadzone = minDimension * 0.12
-        let normalImage = normalPath.flatMap { SkinManifestRuntimeLayout.image(forRelativePath: $0, in: assetsDirectory) }
-        let pressedImage = pressedPath.flatMap { SkinManifestRuntimeLayout.image(forRelativePath: $0, in: assetsDirectory) }
-        let directionalArt: [ARMSX2PadButton: DirectionalFaceArt]? = directional.map { dirs in
-            func resolve(_ d: SkinManifestRuntimeLayout.DirectionalAssetPath) -> DirectionalFaceArt {
-                DirectionalFaceArt(
-                    normal: d.normalPath.flatMap { SkinManifestRuntimeLayout.image(forRelativePath: $0, in: assetsDirectory) },
-                    pressed: d.pressedPath.flatMap { SkinManifestRuntimeLayout.image(forRelativePath: $0, in: assetsDirectory) }
-                )
-            }
-            return [
-                .up: resolve(dirs.up),
-                .down: resolve(dirs.down),
-                .left: resolve(dirs.left),
-                .right: resolve(dirs.right)
-            ]
-        }
-        CompositeDPadView(
-            faces: faces,
-            centroid: centroid,
-            captureDiameter: captureDiameter,
-            deadzone: deadzone,
-            backgroundNormal: normalImage,
-            backgroundPressed: pressedImage,
-            backgroundFrame: visualRect,
-            directional: directionalArt
+        SkinManifestControllerOverlay(
+            layout: layout,
+            assetsDirectory: assetsDirectory,
+            descriptor: descriptor,
+            w: w,
+            h: h,
+            fitScale: fitScale,
+            isLandscape: isLandscape,
+            legacyThumbsticks: dynamicSettings.legacyThumbsticks,
+            swipeCamera: dynamicSettings.swipeCamera,
+            inputSessionGeneration: inputSessionGeneration,
+            inputZones: dynamicInputZones(w: w, h: h, usesLayoutZones: false)
         )
-        .environment(\.padUsesFullSkin, true)
-    }
-
-    @ViewBuilder
-    private func v2StickView(visualRect: CGRect, captureDiameter: CGFloat, normalPath: String?, knobPath: String?, knobSize: CGSize?, assetsDirectory: URL, side: SkinManifestRuntimeLayout.Side) -> some View {
-        let target = min(visualRect.width, visualRect.height)
-        let sizeScale = min(max(target / 68.0, 0.8), 1.6)
-        let knobImage = knobPath.flatMap({ SkinManifestRuntimeLayout.image(forRelativePath: $0, in: assetsDirectory) })
-        ZStack {
-            if let baseImage = normalPath.flatMap({ SkinManifestRuntimeLayout.image(forRelativePath: $0, in: assetsDirectory) }) {
-                Image(uiImage: baseImage)
-                    .resizable()
-                    .interpolation(.high)
-                    .antialiased(true)
-                    .scaledToFit()
-                    .frame(width: visualRect.width, height: visualRect.height)
-                    .allowsHitTesting(false)
-            }
-            StickView(isLeft: side == .left, sizeScale: sizeScale, layoutScale: 1.0, captureDiameter: captureDiameter, knobImage: knobImage, knobSize: knobSize)
-        }
-        .position(x: visualRect.midX, y: visualRect.midY)
     }
 
     var body: some View {
@@ -244,7 +84,7 @@ struct VirtualControllerView: View {
                             landscapeLayout(w: geo.size.width, h: geo.size.height)
                         }
                     }
-                    .environment(\.padOpacity, Double(settings.padOpacity))
+                    .environment(\.padOpacity, Double(settings.controller.padOpacity))
                     .environment(\.padSkin, skin)
                     .environment(\.padSkinDescriptor, descriptor)
                     .environment(\.padUsesFullSkin, usesFullSkin)
@@ -256,7 +96,7 @@ struct VirtualControllerView: View {
                             portraitLayout(w: geo.size.width, h: geo.size.height)
                         }
                     }
-                    .environment(\.padOpacity, Double(settings.padOpacity))
+                    .environment(\.padOpacity, Double(settings.controller.padOpacity))
                     .environment(\.padSkin, skin)
                     .environment(\.padSkinDescriptor, descriptor)
                     .environment(\.padUsesFullSkin, usesFullSkin)
@@ -307,7 +147,7 @@ struct VirtualControllerView: View {
         }
         .onReceive(
             NotificationCenter.default.publisher(
-                for: Notification.Name("ARMSX2RetroAchievementsStateChanged")
+                for: .ARMSX2RetroAchievementsStateChanged
             )
         ) { _ in
             activeTouchActionSession.refreshHardcoreAutomaticFireRestriction()
@@ -362,11 +202,34 @@ struct VirtualControllerView: View {
         let p = perButton ? perButtonPos(id, landscape: landscape, w: areaW, h: areaH) : pos(id, landscape: landscape)
         PadBtn(label: label, w: w, h: h, btn: btn, visibleScaleX: p.scaleX, visibleScaleY: p.scaleY, hitScaleX: p.hitScaleX, hitScaleY: p.hitScaleY)
             .position(x: p.x * areaW, y: p.y * areaH)
+            .opacity(p.opacity)
     }
 
-    // Composite 8-way D-pad used when D-pad diagonals are enabled. Derives the
-    // capture circle and center deadzone from the four cardinal button positions
-    // so it follows custom layouts, per-orientation sizing, and hit scaling.
+    /// Each arrow shows on its own key, else the old editor's "dpad" group key. The 8-way surface needs
+    /// all four, as the face buttons' combo surface does; otherwise each shown arrow stands alone.
+    @ViewBuilder
+    private func placedDPad(landscape: Bool, areaW: CGFloat, areaH: CGFloat) -> some View {
+        let dpadW = VirtualPadButtonOffset.dpadButtonWidth(isLandscape: landscape)
+        if settings.controller.dpadDiagonalsEnabled && isVisible("up") && isVisible("down") && isVisible("left") && isVisible("right") {
+            placedCompositeDPad(landscape: landscape, areaW: areaW, areaH: areaH)
+        } else {
+            if isVisible("up") {
+                placedPadButton(id: "up", label: "▲", w: dpadW, h: dpadW, btn: .up, landscape: landscape, areaW: areaW, areaH: areaH, perButton: true)
+            }
+            if isVisible("down") {
+                placedPadButton(id: "down", label: "▼", w: dpadW, h: dpadW, btn: .down, landscape: landscape, areaW: areaW, areaH: areaH, perButton: true)
+            }
+            if isVisible("left") {
+                placedPadButton(id: "left", label: "◀", w: dpadW, h: dpadW, btn: .left, landscape: landscape, areaW: areaW, areaH: areaH, perButton: true)
+            }
+            if isVisible("right") {
+                placedPadButton(id: "right", label: "▶", w: dpadW, h: dpadW, btn: .right, landscape: landscape, areaW: areaW, areaH: areaH, perButton: true)
+            }
+        }
+    }
+
+    // 8-way D-pad for diagonals. Its capture circle and deadzone come from the four
+    // cardinal buttons, so it follows custom layouts, per-orientation sizing and hit scaling.
     private func placedCompositeDPad(landscape: Bool, areaW: CGFloat, areaH: CGFloat) -> some View {
         let entries: [(id: String, button: ARMSX2PadButton, label: String)] = [
             ("up", .up, "▲"), ("down", .down, "▼"), ("left", .left, "◀"), ("right", .right, "▶")
@@ -387,7 +250,8 @@ struct VirtualControllerView: View {
                 visibleScaleX: p.scaleX,
                 visibleScaleY: p.scaleY,
                 hitScaleX: p.hitScaleX,
-                hitScaleY: p.hitScaleY
+                hitScaleY: p.hitScaleY,
+                opacity: p.opacity
             ))
         }
 
@@ -410,8 +274,7 @@ struct VirtualControllerView: View {
     }
 
     // Composite face-button cluster used when face-button combo zones are enabled.
-    // Derives its centroid and capture circle from the four action-button positions
-    // so it follows custom layouts, per-axis sizing, and hit scaling.
+    // Derives its centroid and capture circle from the four action-button positions.
     private func placedCompositeFaceButtons(landscape: Bool, areaW: CGFloat, areaH: CGFloat) -> some View {
         let entries: [(id: String, button: ARMSX2PadButton, sym: String, clr: Color)] = [
             ("triangle", .triangle, "△", .green),
@@ -436,7 +299,8 @@ struct VirtualControllerView: View {
                 visibleScaleX: p.scaleX,
                 visibleScaleY: p.scaleY,
                 hitScaleX: p.hitScaleX,
-                hitScaleY: p.hitScaleY
+                hitScaleY: p.hitScaleY,
+                opacity: p.opacity
             ))
         }
 
@@ -472,6 +336,7 @@ struct VirtualControllerView: View {
         let p = perButtonPos(id, landscape: landscape, w: areaW, h: areaH)
         PSBtn(sym: sym, clr: clr, sz: sz, btn: btn, visibleScaleX: p.scaleX, visibleScaleY: p.scaleY, hitScaleX: p.hitScaleX, hitScaleY: p.hitScaleY)
             .position(x: p.x * areaW, y: p.y * areaH)
+            .opacity(p.opacity)
     }
 
     @ViewBuilder
@@ -483,7 +348,7 @@ struct VirtualControllerView: View {
         areaH: CGFloat
     ) -> some View {
         let p = pos(id, landscape: landscape)
-        if dynamicSettings.legacyThumbsticks && !(!isLeft && dynamicSettings.swipeCamera) {
+        if (p.floating.map { !$0 } ?? dynamicSettings.legacyThumbsticks) && !(!isLeft && dynamicSettings.swipeCamera) {
             let center = CGPoint(x: p.x * areaW, y: p.y * areaH)
             StickView(
                 isLeft: isLeft,
@@ -493,22 +358,41 @@ struct VirtualControllerView: View {
                 badgeScale: fitScale ?? 1
             )
             .position(center)
+            .opacity(p.opacity)
             .id(inputSessionGeneration)
         }
     }
 
+    /// A stick's stored mode wins; an unset stick follows the global Dynamic Thumbsticks setting.
+    private func stickFloats(_ isLeft: Bool, landscape: Bool) -> Bool {
+        pos(isLeft ? "lstick" : "rstick", landscape: landscape).floating ?? dynamicSettings.dynamicThumbsticks
+    }
+
+    private func floatingZone(_ isLeft: Bool, landscape: Bool, w: CGFloat, h: CGFloat) -> CGRect {
+        let share = pos(isLeft ? "lstick" : "rstick", landscape: landscape).zone ?? PadLayoutMetrics.defaultZone(isLeft: isLeft)
+        return CGRect(x: share.minX * w, y: share.minY * h, width: share.width * w, height: share.height * h)
+    }
+
+    // V2 skins keep the global flags and the halves.
     @ViewBuilder
-    private func dynamicInputZones(w: CGFloat, h: CGFloat) -> some View {
+    private func dynamicInputZones(w: CGFloat, h: CGFloat, usesLayoutZones: Bool) -> some View {
         let conversionSettings = dynamicSettings.effectiveSwipeConversionSettings
         let visualRadius = CGFloat(dynamicSettings.thumbstickRadius)
         let rightAreaScale = CGFloat(
             min(max(dynamicSettings.rightThumbstickAreaScale, 1), 5)
         )
+        let floats = { (isLeft: Bool) in
+            usesLayoutZones ? stickFloats(isLeft, landscape: isLandscape) : dynamicSettings.dynamicThumbsticks
+        }
+        let zone = { (isLeft: Bool) in
+            usesLayoutZones
+                ? floatingZone(isLeft, landscape: isLandscape, w: w, h: h)
+                : CGRect(x: isLeft ? 0 : w / 2, y: 0, width: w / 2, height: h)
+        }
+        let leftZone = zone(true), rightZone = zone(false)
         Group {
-            if dynamicSettings.dynamicThumbsticks && isVisible("lstick") {
-                dynamicThumbstickZone(isLeft: true)
-                    .frame(width: w / 2, height: h)
-                    .position(x: w / 4, y: h / 2)
+            if floats(true) && isVisible("lstick") {
+                floatingStick(isLeft: true, zone: leftZone, w: w, h: h, usesLayout: usesLayoutZones)
             }
 
             if dynamicSettings.swipeCamera && isVisible("rstick") {
@@ -572,18 +456,25 @@ struct VirtualControllerView: View {
                         }
                     }
                 )
-                .frame(width: w / 2, height: h)
-                .position(x: w * 0.75, y: h / 2)
-            } else if dynamicSettings.dynamicThumbsticks && isVisible("rstick") {
-                dynamicThumbstickZone(isLeft: false)
-                    .frame(width: w / 2, height: h)
-                    .position(x: w * 0.75, y: h / 2)
+                .frame(width: rightZone.width, height: rightZone.height)
+                .position(x: rightZone.midX, y: rightZone.midY)
+                .opacity(usesLayoutZones ? pos("rstick", landscape: isLandscape).opacity : 1)
+            } else if floats(false) && isVisible("rstick") {
+                floatingStick(isLeft: false, zone: rightZone, w: w, h: h, usesLayout: usesLayoutZones)
             }
         }
         .id(inputSessionGeneration)
     }
 
-    private func dynamicThumbstickZone(isLeft: Bool) -> some View {
+    private func floatingStick(isLeft: Bool, zone: CGRect, w: CGFloat, h: CGFloat, usesLayout: Bool) -> some View {
+        let p = pos(isLeft ? "lstick" : "rstick", landscape: isLandscape)
+        return dynamicThumbstickZone(isLeft: isLeft, home: usesLayout ? CGPoint(x: p.x * w - zone.minX, y: p.y * h - zone.minY) : nil)
+            .frame(width: zone.width, height: zone.height)
+            .position(x: zone.midX, y: zone.midY)
+            .opacity(usesLayout ? p.opacity : 1)
+    }
+
+    private func dynamicThumbstickZone(isLeft: Bool, home: CGPoint?) -> some View {
         let usesActions = isLeft
             ? dynamicSettings.leftThumbstickActionsEnabled
             : dynamicSettings.rightThumbstickActionsEnabled
@@ -615,6 +506,7 @@ struct VirtualControllerView: View {
             tapActionsEnabled: usesActions,
             maximumTapDuration: dynamicSettings.tapMaximumDuration,
             tapTravelTolerance: CGFloat(dynamicSettings.tapTravelTolerance),
+            home: home,
             onVector: { vector in
                 if isLeft {
                     EmulatorBridge.shared.setLeftStick(x: Float(vector.x), y: Float(vector.y))
@@ -684,24 +576,12 @@ struct VirtualControllerView: View {
                     .allowsHitTesting(false)
             }
 
-            dynamicInputZones(w: w, h: h)
+            dynamicInputZones(w: w, h: h, usesLayoutZones: true)
 
-            // D-pad buttons
-            if isVisible("dpad") {
-                if settings.dpadDiagonalsEnabled {
-                    placedCompositeDPad(landscape: true, areaW: w, areaH: h)
-                } else {
-                    let dpadW = VirtualPadButtonOffset.dpadButtonWidth(isLandscape: true)
-                    placedPadButton(id: "up", label: "▲", w: dpadW, h: dpadW, btn: .up, landscape: true, areaW: w, areaH: h, perButton: true)
-                    placedPadButton(id: "down", label: "▼", w: dpadW, h: dpadW, btn: .down, landscape: true, areaW: w, areaH: h, perButton: true)
-                    placedPadButton(id: "left", label: "◀", w: dpadW, h: dpadW, btn: .left, landscape: true, areaW: w, areaH: h, perButton: true)
-                    placedPadButton(id: "right", label: "▶", w: dpadW, h: dpadW, btn: .right, landscape: true, areaW: w, areaH: h, perButton: true)
-                }
-            }
+            placedDPad(landscape: true, areaW: w, areaH: h)
 
-            // Action buttons: composite combo surface when enabled (and all four face
-            // buttons are visible); otherwise individual buttons with per-button visibility.
-            if settings.faceComboZonesEnabled,
+            // The combo surface needs all four face buttons visible; otherwise each button stands alone.
+            if settings.controller.faceComboZonesEnabled,
                isVisible("triangle") && isVisible("cross") && isVisible("square") && isVisible("circle") {
                 placedCompositeFaceButtons(landscape: true, areaW: w, areaH: h)
             } else {
@@ -744,6 +624,12 @@ struct VirtualControllerView: View {
             if isVisible("rstick") {
                 placedStick(id: "rstick", isLeft: false, landscape: true, areaW: w, areaH: h)
             }
+            if isVisible("l3") {
+                placedPadButton(id: "l3", label: "L3", w: 36, h: 36, btn: .L3, landscape: true, areaW: w, areaH: h)
+            }
+            if isVisible("r3") {
+                placedPadButton(id: "r3", label: "R3", w: 36, h: 36, btn: .R3, landscape: true, areaW: w, areaH: h)
+            }
         }
     }
 
@@ -762,7 +648,7 @@ struct VirtualControllerView: View {
                     .allowsHitTesting(false)
             }
 
-            dynamicInputZones(w: w, h: h)
+            dynamicInputZones(w: w, h: h, usesLayoutZones: true)
 
             GeometryReader { cGeo in
                 let cW = cGeo.size.width
@@ -787,22 +673,10 @@ struct VirtualControllerView: View {
                     placedPadButton(id: "start", label: "START", w: 48, h: 22, btn: .start, landscape: false, areaW: cW, areaH: cH)
                 }
 
-                // D-pad buttons
-                if isVisible("dpad") {
-                    if settings.dpadDiagonalsEnabled {
-                        placedCompositeDPad(landscape: false, areaW: cW, areaH: cH)
-                    } else {
-                        let dpadW = VirtualPadButtonOffset.dpadButtonWidth(isLandscape: false)
-                        placedPadButton(id: "up", label: "▲", w: dpadW, h: dpadW, btn: .up, landscape: false, areaW: cW, areaH: cH, perButton: true)
-                        placedPadButton(id: "down", label: "▼", w: dpadW, h: dpadW, btn: .down, landscape: false, areaW: cW, areaH: cH, perButton: true)
-                        placedPadButton(id: "left", label: "◀", w: dpadW, h: dpadW, btn: .left, landscape: false, areaW: cW, areaH: cH, perButton: true)
-                        placedPadButton(id: "right", label: "▶", w: dpadW, h: dpadW, btn: .right, landscape: false, areaW: cW, areaH: cH, perButton: true)
-                    }
-                }
+                placedDPad(landscape: false, areaW: cW, areaH: cH)
 
-                // Action buttons: composite combo surface when enabled (and all four face
-                // buttons are visible); otherwise individual buttons with per-button visibility.
-                if settings.faceComboZonesEnabled,
+                // The combo surface needs all four face buttons visible; otherwise each button stands alone.
+                if settings.controller.faceComboZonesEnabled,
                    isVisible("triangle") && isVisible("cross") && isVisible("square") && isVisible("circle") {
                     placedCompositeFaceButtons(landscape: false, areaW: cW, areaH: cH)
                 } else {
@@ -827,135 +701,13 @@ struct VirtualControllerView: View {
                 if isVisible("rstick") {
                     placedStick(id: "rstick", isLeft: false, landscape: false, areaW: cW, areaH: cH)
                 }
+                if isVisible("l3") {
+                    placedPadButton(id: "l3", label: "L3", w: 36, h: 36, btn: .L3, landscape: false, areaW: cW, areaH: cH)
+                }
+                if isVisible("r3") {
+                    placedPadButton(id: "r3", label: "R3", w: 36, h: 36, btn: .R3, landscape: false, areaW: cW, areaH: cH)
+                }
             }
-        }
-    }
-}
-
-// MARK: - Manifest v2 single button
-private struct SkinManifestButtonView: View {
-    let button: ARMSX2PadButton
-    let visualRect: CGRect
-    let hitRect: CGRect
-    let normalPath: String?
-    let pressedPath: String?
-    let assetsDirectory: URL
-    let descriptor: VPadSkinDescriptor
-    @State private var normalImage: UIImage? = nil
-    @State private var pressedImage: UIImage? = nil
-    @State private var on = false
-    @Environment(\.padOpacity) private var padOpacity
-
-    private var symbol: String {
-        switch button {
-        case .up: return "\u{25b2}"
-        case .down: return "\u{25bc}"
-        case .left: return "\u{25c0}"
-        case .right: return "\u{25b6}"
-        case .cross: return "\u{2715}"
-        case .circle: return "\u{25cb}"
-        case .square: return "\u{25a1}"
-        case .triangle: return "\u{25b3}"
-        case .L1: return "L1"
-        case .L2: return "L2"
-        case .R1: return "R1"
-        case .R2: return "R2"
-        case .start: return "START"
-        case .select: return "SEL"
-        case .L3: return "L3"
-        case .R3: return "R3"
-        @unknown default: return ""
-        }
-    }
-
-    private var accessibilityName: String {
-        switch button {
-        case .up: return "D-pad up"
-        case .down: return "D-pad down"
-        case .left: return "D-pad left"
-        case .right: return "D-pad right"
-        case .triangle: return "Triangle"
-        case .cross: return "Cross"
-        case .square: return "Square"
-        case .circle: return "Circle"
-        case .L1: return "L1"
-        case .R1: return "R1"
-        case .L2: return "L2"
-        case .R2: return "R2"
-        case .start: return "Start"
-        case .select: return "Select"
-        case .L3: return "L3"
-        case .R3: return "R3"
-        @unknown default: return symbol
-        }
-    }
-
-    var body: some View {
-        ZStack {
-            Color.clear
-                .frame(width: hitRect.width, height: hitRect.height)
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { _ in setPressed(true) }
-                        .onEnded { _ in setPressed(false) }
-                )
-                .position(x: hitRect.midX, y: hitRect.midY)
-
-            visualFace
-                .frame(width: visualRect.width, height: visualRect.height)
-                .position(x: visualRect.midX, y: visualRect.midY)
-                .allowsHitTesting(false)
-                .opacity(padOpacity)
-        }
-        .onDisappear { setPressed(false) }
-        .task(id: normalPath ?? "") {
-            normalImage = normalPath.flatMap { SkinManifestRuntimeLayout.image(forRelativePath: $0, in: assetsDirectory) }
-        }
-        .task(id: pressedPath ?? "") {
-            pressedImage = pressedPath.flatMap { SkinManifestRuntimeLayout.image(forRelativePath: $0, in: assetsDirectory) }
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(accessibilityName)
-        .accessibilityAddTraits(.isButton)
-    }
-
-    @ViewBuilder
-    private var visualFace: some View {
-        if on, let pressed = pressedImage ?? normalImage {
-            Image(uiImage: pressed)
-                .resizable()
-                .interpolation(.high)
-                .antialiased(true)
-                .scaledToFit()
-                .brightness(0.12)
-                .scaleEffect(0.94)
-        } else if let normal = normalImage {
-            Image(uiImage: normal)
-                .resizable()
-                .interpolation(.high)
-                .antialiased(true)
-                .scaledToFit()
-        } else {
-            ControllerAssetImage(
-                fileName: ControllerAsset.fileName(for: button),
-                fallback: symbol,
-                fallbackColor: on ? .white : .white.opacity(0.85),
-                fallbackFontSize: min(visualRect.width, visualRect.height) * 0.4,
-                skin: .custom,
-                descriptor: descriptor
-            )
-            .brightness(on ? 0.18 : 0)
-            .scaleEffect(on ? 0.92 : 1.0)
-        }
-    }
-
-    private func setPressed(_ pressed: Bool) {
-        guard on != pressed else { return }
-        on = pressed
-        EmulatorBridge.shared.setPadButton(button, pressed: pressed)
-        if pressed, SettingsStore.shared.hapticFeedback {
-            GameEventHaptics.shared.medium.impactOccurred()
         }
     }
 }

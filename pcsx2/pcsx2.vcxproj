@@ -409,6 +409,9 @@
     <ClCompile Include="GS\Renderers\Vulkan\GSDeviceVK.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='ARM64'">true</ExcludedFromBuild>
     </ClCompile>
+    <ClCompile Include="GS\Renderers\Vulkan\GSRunEmitterVK.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='ARM64'">true</ExcludedFromBuild>
+    </ClCompile>
     <ClCompile Include="GS\Renderers\Vulkan\GSTextureVK.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='ARM64'">true</ExcludedFromBuild>
     </ClCompile>
@@ -441,6 +444,7 @@
     <ClCompile Include="SIO\Pad\PadNegcon.cpp" />
     <ClCompile Include="SIO\Pad\PadNotConnected.cpp" />
     <ClCompile Include="SIO\Pad\PadPopn.cpp" />
+    <ClCompile Include="SIO\Pad\PadScript.cpp" />
     <ClCompile Include="SIO\Sio.cpp" />
     <ClCompile Include="SIO\Sio0.cpp" />
     <ClCompile Include="SIO\Sio2.cpp" />
@@ -476,6 +480,8 @@
     <ClCompile Include="GS\GSBlock.cpp" />
     <ClCompile Include="GS\GSCapture.cpp" />
     <ClCompile Include="GS\GSCacheFile.cpp" />
+    <ClCompile Include="GS\GSBlockId.cpp" />
+    <ClCompile Include="GS\GSCompileQueue.cpp" />
     <ClCompile Include="GS\GSClut.cpp" />
     <ClCompile Include="GS\Renderers\Common\GSDevice.cpp" />
     <ClCompile Include="GS\Renderers\Common\GSHeadlessPresent.cpp" />
@@ -518,6 +524,8 @@
     <ClCompile Include="GS\Renderers\Common\GSRenderer.cpp" />
     <ClCompile Include="GS\Renderers\HW\GSLineRuns.cpp" />
     <ClCompile Include="GS\Renderers\HW\GSRendererHW.cpp" />
+    <ClCompile Include="GS\Renderers\HW\GSRendererHWBurstMemo.cpp" />
+    <ClCompile Include="GS\Renderers\HW\GSRendererHWCopyRuns.cpp" />
     <ClCompile Include="GS\Renderers\HW\GSRendererHWMultiISA.cpp" />
     <ClCompile Include="GS\Renderers\Null\GSRendererNull.cpp" />
     <ClCompile Include="GS\Renderers\Null\GSDeviceNone.cpp" />
@@ -533,6 +541,8 @@
       <ExcludedFromBuild Condition="'$(Platform)'=='ARM64'">true</ExcludedFromBuild>
     </ClCompile>
     <ClCompile Include="GS\Renderers\HW\GSTextureCache.cpp" />
+    <ClCompile Include="GS\Renderers\HW\GSBurstMemo.cpp" />
+    <ClCompile Include="GS\Renderers\HW\GSDrawRow.cpp" />
     <ClCompile Include="GS\Renderers\HW\GSDrawLog.cpp" />
     <ClCompile Include="GS\Renderers\SW\GSTextureCacheSW.cpp" />
     <ClCompile Include="GS\GSUtil.cpp" />
@@ -635,6 +645,7 @@
     </ClCompile>
     <ClCompile Include="SPR.cpp" />
     <ClCompile Include="Gif.cpp" />
+    <ClCompile Include="R5900IssueModel.cpp" />
     <ClCompile Include="R5900OpcodeTables.cpp" />
     <ClCompile Include="x86\iCOP0.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'!='x64'">true</ExcludedFromBuild>
@@ -927,6 +938,7 @@
     <ClInclude Include="Host\AudioStreamTypes.h" />
     <ClInclude Include="ImGui\FullscreenUI.h" />
     <ClInclude Include="ImGui\FullscreenUI_Internal.h" />
+    <ClInclude Include="ImGui\FullscreenUI_PageDwell.h" />
     <ClInclude Include="ImGui\FullscreenUIShot.h" />
     <ClInclude Include="ImGui\ImGuiAnimated.h" />
     <ClInclude Include="ImGui\ImGuiFullscreen.h" />
@@ -946,6 +958,9 @@
     <ClInclude Include="GS\Renderers\HW\GSTextureUpscaleSupport.h" />
     <ClInclude Include="GS\Renderers\HW\GSTextureUpscaler.h" />
     <ClInclude Include="GS\Renderers\Vulkan\GSDeviceVK.h">
+      <ExcludedFromBuild Condition="'$(Platform)'=='ARM64'">true</ExcludedFromBuild>
+    </ClInclude>
+    <ClInclude Include="GS\Renderers\Vulkan\GSRunEmitterVK.h">
       <ExcludedFromBuild Condition="'$(Platform)'=='ARM64'">true</ExcludedFromBuild>
     </ClInclude>
     <ClInclude Include="GS\Renderers\Vulkan\GSTextureVK.h">
@@ -983,6 +998,7 @@
     <ClInclude Include="SIO\Pad\PadNegcon.h" />
     <ClInclude Include="SIO\Pad\PadNotConnected.h" />
     <ClInclude Include="SIO\Pad\PadPopn.h" />
+    <ClInclude Include="SIO\Pad\PadScript.h" />
     <ClInclude Include="SIO\Pad\PadTypes.h" />
     <ClInclude Include="SIO\Sio.h" />
     <ClInclude Include="SIO\Sio0.h" />
@@ -1006,6 +1022,7 @@
     <ClInclude Include="GS\GSBlock.h" />
     <ClInclude Include="GS\GSCapture.h" />
     <ClInclude Include="GS\GSCacheFile.h" />
+    <ClInclude Include="GS\GSBlockId.h" />
     <ClInclude Include="GS\GSClut.h" />
     <ClInclude Include="GS\Renderers\Common\GSShaderEnums.h" />
     <ClInclude Include="GS\Renderers\Common\GSDevice.h" />
@@ -1032,6 +1049,7 @@
     <ClInclude Include="GS\Renderers\Common\GSGPUProfilePrivate.h" />
     <ClInclude Include="GS\GSLocalMemory.h" />
     <ClInclude Include="GS\GSLzma.h" />
+    <ClInclude Include="GS\GSCompileQueue.h" />
     <ClInclude Include="GS\GSCompileStats.h" />
     <ClInclude Include="GS\GSPerfMon.h" />
     <ClInclude Include="GS\GSPng.h" />
@@ -1051,6 +1069,7 @@
     <ClInclude Include="GS\Renderers\SW\GSDepthWalk.h" />
     <ClInclude Include="GS\Renderers\SW\GSLevelOfDetail.h" />
     <ClInclude Include="GS\Renderers\SW\GSPerspectivePlane.h" />
+    <ClInclude Include="GS\Renderers\SW\GSStqExtremes.h" />
     <ClInclude Include="GS\Renderers\SW\GSScanlineEnvironment.h" />
     <ClInclude Include="GS\Renderers\SW\GSVertexQDivide.h" />
     <ClInclude Include="GS\Renderers\SW\GSSetupPrimCodeGenerator.all.h">
@@ -1067,6 +1086,8 @@
     <ClInclude Include="GS\Renderers\HW\GSTextureCache.h" />
     <ClInclude Include="GS\Renderers\SW\GSTextureCacheSW.h" />
     <ClInclude Include="GS\Renderers\SW\GSSwTextureDirty.h" />
+    <ClInclude Include="GS\Renderers\SW\GSSwTargetAlias.h" />
+    <ClInclude Include="GS\Renderers\SW\GSSwTextureReaders.h" />
     <ClInclude Include="GS\GSJobQueue.h" />
     <ClInclude Include="GS\GSUtil.h" />
     <ClInclude Include="GS\GSVector.h" />
@@ -1077,9 +1098,13 @@
     <ClInclude Include="GS\Renderers\Common\GSVertex.h" />
     <ClInclude Include="GS\Renderers\HW\GSVertexHW.h" />
     <ClInclude Include="GS\Renderers\HW\GSAlphaKnownBits.h" />
+    <ClInclude Include="GS\Renderers\HW\GSAlphaKnownRects.h" />
     <ClInclude Include="GS\Renderers\HW\GSTargetRebase.h" />
     <ClInclude Include="GS\Renderers\HW\GSDepthCoverage.h" />
     <ClInclude Include="GS\Renderers\HW\GSDrawAlphaMask.h" />
+    <ClInclude Include="GS\Renderers\HW\GSBurstMemo.h" />
+    <ClInclude Include="GS\Renderers\HW\GSDrawRow.h" />
+    <ClInclude Include="GS\Renderers\HW\GSDepthFormatMove.h" />
     <ClInclude Include="GS\Renderers\HW\GSDrawLog.h" />
     <ClInclude Include="GS\Renderers\HW\GSLineRuns.h" />
     <ClInclude Include="GS\Renderers\HW\GSLineWalk.h" />
@@ -1091,12 +1116,15 @@
     <ClInclude Include="GS\Renderers\Common\GSFieldShiftPolicy.h" />
     <ClInclude Include="GS\Renderers\Common\GSBlendCarry.h" />
     <ClInclude Include="GS\Renderers\Common\GSBlendConstantPolicy.h" />
+    <ClInclude Include="GS\Renderers\Common\GSRunsPolicy.h" />
     <ClInclude Include="GS\Renderers\Common\GSBackThreadPolicy.h" />
     <ClInclude Include="GS\Renderers\Common\GSCopyRoadBlendingPolicy.h" />
     <ClInclude Include="GS\Renderers\Common\GSDynamicFeedbackLoopPolicy.h" />
     <ClInclude Include="GS\Renderers\Common\GSAlphaBitLogicOp.h" />
+    <ClInclude Include="GS\Renderers\Common\GSRunSnapshot.h" />
     <ClInclude Include="GS\Renderers\Common\GSReplacementAlphaSnap.h" />
     <ClInclude Include="GS\Renderers\Common\GSFastStencilShadow.h" />
+    <ClInclude Include="GS\Renderers\Common\GSStencilCounter.h" />
     <ClInclude Include="GS\Renderers\Common\GSFramebufferFetchPolicy.h" />
     <ClInclude Include="GS\Renderers\Common\GSMeasurementOverrides.h" />
     <ClInclude Include="GS\Renderers\Common\GSInterlaceModePolicy.h" />
@@ -1106,6 +1134,7 @@
     <ClInclude Include="GS\Renderers\Common\GSDrawRoad.h" />
     <ClInclude Include="GS\Renderers\Common\GSSelfReadRoadPolicy.h" />
     <ClInclude Include="GS\Renderers\Common\GSSnapshotPolicy.h" />
+    <ClInclude Include="GS\Renderers\Common\GSTargetSizePolicy.h" />
     <ClInclude Include="GS\Renderers\Common\GSStreamRingFlushRange.h" />
     <ClInclude Include="GS\Renderers\Common\GSStreamRingGrowth.h" />
     <ClInclude Include="GS\DriverReport\GSDriverReport.h" />
@@ -1116,6 +1145,10 @@
     <ClInclude Include="GS\DriverReport\GSDriverReportSystem.h" />
     <ClInclude Include="GS\DriverReport\GSDriverReportVulkan.h" />
     <ClInclude Include="GS\Renderers\Common\GSStreamRingMemoryPolicy.h" />
+    <ClInclude Include="GS\Renderers\Common\GSRawBindCache.h" />
+    <ClInclude Include="GS\Renderers\Common\GSShortRunTextures.h" />
+    <ClInclude Include="GS\Renderers\Common\GSRowEmitter.h" />
+    <ClInclude Include="GS\Renderers\Common\GSStreamRingRegistry.h" />
     <ClInclude Include="GS\GSXXH.h" />
     <ClInclude Include="GS\MultiISA.h" />
     <ClInclude Include="GS\GSBackQueue.h" />
@@ -1207,6 +1240,7 @@
     <ClInclude Include="SPR.h" />
     <ClInclude Include="Gif.h" />
     <ClInclude Include="R5900.h" />
+    <ClInclude Include="R5900IssueModel.h" />
     <ClInclude Include="R5900OpcodeTables.h" />
     <ClInclude Include="COP0.h" />
     <ClInclude Include="x86\iR5900.h" />

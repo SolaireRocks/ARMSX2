@@ -73,6 +73,9 @@ object ReportFiles {
     const val REPORT = "report.json"
     const val SYSTEM = "system.json"
     const val EMULOG = "emulog.txt.gz"
+
+    /** The emulog of the run before: the log of the last earlier run that started a game. See [LogBackup]. */
+    const val EMULOG_PREVIOUS = "emulog-previous.txt.gz"
     const val LOGCAT = "logcat.txt.gz"
     const val SETTINGS = "settings.json.gz"
     const val JAVA_CRASHES = "java-crashes.txt.gz"
@@ -84,7 +87,7 @@ object ReportFiles {
 
     /** Everything that may be in a bundle, in the order the consent screen lists it. */
     val ALL = listOf(
-        REPORT, SYSTEM, EMULOG, LOGCAT, SETTINGS, JAVA_CRASHES, EXIT_INFO, TOMBSTONE, ANR, GS_DUMP, SAVESTATE,
+        REPORT, SYSTEM, EMULOG, EMULOG_PREVIOUS, LOGCAT, SETTINGS, JAVA_CRASHES, EXIT_INFO, TOMBSTONE, ANR, GS_DUMP, SAVESTATE,
     )
 
     private val NAME = Regex("^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -141,6 +144,12 @@ data class ReportOrigin(
     val crashMarker: CrashMarker.Marker? = null,
     /** The stats overlay's numbers when the flow opened, from `getPerfSnapshot`. */
     val perfAtOpen: String? = null,
+    /**
+     * The live clock and thermal state when the flow opened, from `getPowerSnapshot`. The policy
+     * fields (governor, policy max) are load-independent, so this alone can show that the device
+     * was clamped; `report.json` carries a second sample as `power_after_resume` for the load.
+     */
+    val powerAtOpen: String? = null,
 )
 
 /** `report.json`, and the summary the create call carries, built from plain values. */

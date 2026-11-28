@@ -1,5 +1,8 @@
 add_pcsx2_test(core_test
 	ee_fpu_regfile_tests.cpp
+	gif_tag_analyze_tests.cpp
+	soundtouch_crosscorr_tests.cpp
+	gif_path_buffer_tests.cpp
 	ee_clamp_mode_tests.cpp
 	vu_clamp_mode_tests.cpp
 	vuaot_setting_tests.cpp
@@ -29,11 +32,14 @@ add_pcsx2_test(core_test
 	iop_thread_host_calls_tests.cpp
 	iop_thread_fpcr_tests.cpp
 	iop_thread_threaded_tests.cpp
+	iop_thread_seccomp_tests.cpp
 	pad_input_tests.cpp
+	pad_script_tests.cpp
 	trigger_rest_deadzone_tests.cpp
 	shared_word_tests.cpp
 	audio_stream_tests.cpp
 	IopThreadTestSupport.h
+	SifRestartTestSupport.h
 	StubHostTasks.h
 	sif_pump_tests.cpp
 	sbus_tests.cpp
@@ -48,6 +54,8 @@ add_pcsx2_test(core_test
 	ee_cycle_rate_controller_tests.cpp
 	ee_cycle_rate_eligibility_tests.cpp
 	ee_cycle_rate_sampler_tests.cpp
+	memcard_folder_tests.cpp
+	embedded_resources_tests.cpp
 	MockMemoryInterface.h
 	StubHost.cpp
 )
@@ -55,6 +63,10 @@ add_pcsx2_test(core_test
 # The game database tests parse the real GameIndex.yaml and the mobile overlay from the source tree.
 set_source_files_properties(iop_thread_gamedb_tests.cpp PROPERTIES COMPILE_DEFINITIONS
 	"ARMSX2_GAMEINDEX_YAML=\"${CMAKE_SOURCE_DIR}/bin/resources/GameIndex.yaml\";ARMSX2_GAMEDB_OVERLAY_YAML=\"${CMAKE_SOURCE_DIR}/bin/resources-overlay/armsx2_overrides.yaml\"")
+
+# The embedded-resources test compares the renderer's shader text with the file in the source tree.
+set_source_files_properties(embedded_resources_tests.cpp PROPERTIES COMPILE_DEFINITIONS
+	"ARMSX2_SOURCE_CONVERT_GLSL=\"${CMAKE_SOURCE_DIR}/bin/resources/shaders/vulkan/convert.glsl\"")
 
 # gsrunner_affinity_tests.cpp includes the runner's own -affinity parse header; the flag
 # decides which cores a measurement round runs on, so it is worth a test even though the
@@ -67,11 +79,14 @@ if(ARCH_ARM64)
 	# Phase 0.6: ARM64 JIT toolchain smoke test (emit + execute ARM64 code).
 	target_sources(core_test PRIVATE arm64_emit_test.cpp)
 	target_sources(core_test PRIVATE arm64_lane_gather_tests.cpp)
+	target_sources(core_test PRIVATE arm64_block_lut_tests.cpp)
 endif()
 
-# GSLsfg.cpp only builds with the Vulkan renderer, so its structural-PE-check test follows it.
+# GSLsfg.cpp only builds with the Vulkan renderer, so its tests follow it.
 if(USE_VULKAN)
 	target_sources(core_test PRIVATE lsfg_dll_check_tests.cpp)
+	target_sources(core_test PRIVATE lsfg_swap_chain_rebuild_tests.cpp)
+	target_sources(core_test PRIVATE vk_window_system_tests.cpp)
 endif()
 
 # The recompiler differential-test harness drives the arm64 JIT through
@@ -168,3 +183,7 @@ if(WIN32 AND TARGET SDL3::SDL3)
 			COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${SDL3_DLL_PATH}" "$<TARGET_FILE_DIR:core_test>")
 	endif()
 endif()
+
+# soundtouch_crosscorr_tests reaches TDStretch, a SoundTouch source header the library does not export.
+target_include_directories(core_test PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/soundtouch/source/SoundTouch)
+target_link_libraries(core_test PRIVATE SoundTouch::SoundTouch)

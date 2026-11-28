@@ -42,6 +42,7 @@
 #include "Recording/InputRecordingControls.h"
 #include "SIO/Memcard/MemoryCardFile.h"
 #include "SIO/Pad/Pad.h"
+#include "SIO/Pad/PadScript.h"
 #include "SIO/Sio.h"
 #include "SIO/Sio0.h"
 #include "SIO/Sio2.h"
@@ -232,6 +233,8 @@ static std::string s_elf_path;
 static std::pair<u32, u32> s_elf_text_range;
 static bool s_elf_executed = false;
 static std::string s_elf_override;
+static std::string s_no_disc_serial;
+static u32 s_no_disc_crc;
 static std::string s_game_settings_override;
 
 // Namco System 246/256 arcade boards (PCSX2x6, see common/ARCADE.h): what the running arcade game's .acgame
@@ -1473,6 +1476,16 @@ void VMManager::UpdateDiscDetails(bool booting)
 			s_disc_crc = 0; // set below
 			s_cur_region = "NTSC";
 		}
+		else if (!s_no_disc_serial.empty())
+		{
+			// No disc, but the caller names the game (VMBootParameters::no_disc_serial).
+			s_disc_serial = s_no_disc_serial;
+			s_disc_elf = {};
+			s_disc_version = {};
+			s_disc_crc = s_no_disc_crc;
+			s_cur_region = (BiosZone == "Europe") ? "PAL" : "NTSC";
+			serial_is_valid = true;
+		}
 		else
 		{
 			s_disc_serial = BiosSerial;
@@ -1622,6 +1635,15 @@ void VMManager::UpdateELFInfo(std::string elf_path)
 	{
 		if (!elf_path.empty())
 			Console.Error(fmt::format("Failed to read ELF being loaded: {}: {}", elf_path, error.GetDescription()));
+
+		// A savestate loaded with no disc (VMBootParameters::no_disc_serial) names an ELF that cannot be
+		// read, but vmFreeze() has already restored its CRC. Keep the path and the CRC so the game counts
+		// as booted and its GameDB fixes and patches apply.
+		if (!elf_path.empty() && !s_no_disc_serial.empty())
+		{
+			s_elf_path = std::move(elf_path);
+			return;
+		}
 
 		s_elf_path = {};
 		s_elf_text_range = {};
@@ -2086,6 +2108,8 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 			GSDumpReplayer::Shutdown();
 
 		s_elf_override = {};
+		s_no_disc_serial = {};
+		s_no_disc_crc = 0;
 		s_game_settings_override = {};
 		ClearELFInfo();
 		ClearDiscDetails();
@@ -2105,6 +2129,8 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 	std::string state_to_load;
 
 	s_elf_override = boot_params.elf_override;
+	s_no_disc_serial = boot_params.no_disc_serial;
+	s_no_disc_crc = boot_params.no_disc_crc;
 	if (!boot_params.save_state.empty())
 		state_to_load = boot_params.save_state;
 
@@ -2167,13 +2193,33 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 	if (!GSDumpReplayer::IsReplayingDump())
 	{
 		Console.WriteLn("Loading BIOS...");
-		if (!LoadBIOS())
+		std::string bios_path;
+		const BIOSLoadResult bios_result = LoadBIOS(&bios_path);
+		if (bios_result == BIOSLoadResult::Unreadable)
+		{
+			Error::SetStringFmt(error, TRANSLATE_FS("VMManager", "The BIOS file '{}' could not be read."),
+				Path::GetFileName(bios_path));
+			return VMBootResult::BIOSNotUsable;
+		}
+		if (bios_result == BIOSLoadResult::NotABIOS)
+		{
+			Error::SetStringFmt(error, TRANSLATE_FS("VMManager", "The BIOS file '{}' is not a PlayStation 2 BIOS image, or it is damaged."),
+				Path::GetFileName(bios_path));
+			return VMBootResult::BIOSNotUsable;
+		}
+		if (bios_result == BIOSLoadResult::PS1BIOS)
+		{
+			Error::SetStringFmt(error, TRANSLATE_FS("VMManager", "The BIOS file '{}' is a PlayStation 1 BIOS. PS1 BIOS files don't work for the PlayStation 2: use a BIOS dumped from a PlayStation 2."),
+				Path::GetFileName(bios_path));
+			return VMBootResult::BIOSNotUsable;
+		}
+		if (bios_result == BIOSLoadResult::NotFound)
 		{
 			if (Arcade::IsActive())
 			{
 				Error::SetString(error, TRANSLATE_STR("VMManager",
 					"Arcade games need the BIOS of a Namco System 246 or 256 board (a COH-H BIOS) in the BIOS folder."));
-				return VMBootResult::StartupFailure;
+				return VMBootResult::BIOSNotFound;
 			}
 			Error::SetStringFmt(error,
 				TRANSLATE_FS("VMManager",
@@ -2183,7 +2229,7 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 					"PCSX2 will be able to run once you've placed your BIOS image inside the folder named \"bios\" within the data directory "
 					"(Tools Menu -> Open Data Directory)."),
 				PCSX2_DOCUMENTATION_BIOS_URL_SHORTENED);
-			return VMBootResult::StartupFailure;
+			return VMBootResult::BIOSNotFound;
 		}
 
 		// Must happen after BIOS load, depends on BIOS version.
@@ -2470,9 +2516,12 @@ void VMManager::Shutdown(bool save_resume_state)
 	// end input recording before clearing state
 	if (g_InputRecording.isActive())
 		g_InputRecording.stop();
+	PadScript::OnShutdown();
 
 	SaveSessionTime(s_disc_serial);
 	s_elf_override = {};
+	s_no_disc_serial = {};
+	s_no_disc_crc = 0;
 	s_game_settings_override = {};
 	ClearELFInfo();
 	CDVDsys_ClearFiles();
@@ -2728,6 +2777,7 @@ bool VMManager::DoLoadState(const char* filename, Error* error)
 		return false;
 
 	Host::OnSaveStateLoaded(filename, true);
+	PadScript::OnStateLoaded();
 	if (g_InputRecording.isActive())
 	{
 		g_InputRecording.handleLoadingSavestate();
@@ -3577,10 +3627,11 @@ void VMManager::LogCPUCapabilities()
 	Console.WriteLn();
 
 #ifdef ARCH_ARM64
+	// Padding to a larger line than the CPU's only costs a few bytes. Padding to a
+	// smaller one lets two threads' data share a line, which is worth a warning.
 	const size_t runtime_cache_line_size = HostSys::GetRuntimeCacheLineSize();
-	if (__cachelinesize != runtime_cache_line_size)
+	if (__cachelinesize < runtime_cache_line_size)
 	{
-		// Not fatal, but does have performance implications.
 		WARNING_LOG(
 			"Cache line size mismatch. This build was compiled with {} byte lines, but the system has {} byte lines.",
 			__cachelinesize, runtime_cache_line_size);
@@ -3910,6 +3961,12 @@ void VMManager::Internal::VSyncOnCPUThread()
 	PollDiscordPresence();
 
 	AutoTune::OnVSync();
+
+#if defined(__linux__)
+	// A syscall the system's seccomp filter refused returned ENOSYS to its caller (see PageFaultHandler::Install).
+	for (int nr; (nr = PageFaultHandler::TakeRefusedSyscall()) >= 0;)
+		Console.Warning("Host: seccomp refused syscall %d; it returned ENOSYS.", nr);
+#endif
 }
 
 void VMManager::Internal::PollInputOnCPUThread()
@@ -5165,8 +5222,8 @@ bool VMManager::Internal::GSBackThreadWouldShareBusyCore()
 int g_android_affinity_mode = 7;
 #endif
 
-// Where an IOP thread that was not given a processor of its own goes (IopThread::UnpinnedIopThreadMask): outside
-// the performance tier when the tier is too narrow for every thread that wants it. 0 when it can float.
+// The processors a concurrent IOP thread is confined to (IopThread::SlowCoresMask): everything outside the
+// performance tier. 0 when there is no such place, and whoever is placing the thread decides.
 static u64 GetIopThreadOutsideTierMask()
 {
 #if defined(__linux__)
@@ -5179,7 +5236,7 @@ static u64 GetIopThreadOutsideTierMask()
 		if (proc && GetProcessorIdForProcessor(proc) < 64)
 			all |= static_cast<u64>(1) << GetProcessorIdForProcessor(proc);
 	}
-	return IopThread::UnpinnedIopThreadMask(GetPerformanceCoresMask(), all, EmuConfig.Speedhacks.vuThread, IopThread::PlacesThread());
+	return IopThread::SlowCoresMask(GetPerformanceCoresMask(), all, IopThread::PlacesThread());
 #else
 	return 0; // no capacity source here: the tier cannot be read
 #endif
@@ -5189,19 +5246,18 @@ static u64 GetIopThreadOutsideTierMask()
 // thread, and that may have been narrowed to one core, so a thread that exists is always given a mask explicitly
 // (0 meaning any processor) rather than left to inherit one. Without a thread there is nothing to place.
 //
-// "Any processor" is the wrong answer on a host whose performance tier is narrower than the threads that want it,
-// whichever affinity mode asked for it: the thread spins while it waits, and floating it puts it on the big cores
-// beside the EE, GS and VU1 threads. Those requests become "every processor outside the tier".
+// On a host with slower cores the thread goes there whatever `mask` asks for, so no placement mode can put it on a
+// fast core. SlowCoresMask says why. `mask` only applies on a host with no slower core, or with no concurrent thread.
 static void SetIopThreadAffinity(u64 mask)
 {
 	if (!IopThread::g_thread.IsRunning())
 		return;
 
-	if (mask == 0)
+	const u64 slow_cores = GetIopThreadOutsideTierMask();
+	if (slow_cores != 0)
 	{
-		mask = GetIopThreadOutsideTierMask();
-		if (mask != 0)
-			INFO_LOG("IOP thread pinned outside the performance tier (mask 0x{:x})", mask);
+		mask = slow_cores;
+		INFO_LOG("IOP thread pinned outside the performance tier (mask 0x{:x})", mask);
 	}
 	IopThread::g_thread.GetThreadHandle().SetAffinity(mask);
 }
@@ -5379,8 +5435,7 @@ void VMManager::SetEmuThreadAffinities()
 		// can't be read, or the fast tier is too narrow, we do NOTHING rather than something
 		// harmful. Note this deliberately does NOT fall through to the ordered per-core path
 		// below; that path is the pinning this mode exists to avoid.
-		// The IOP thread, when it runs beside the EE, is one more of them.
-		const IopThread::TierPlan tier = IopThread::PlanTier(perf_mask, android_mtvu, iop_thread);
+		const IopThread::TierPlan tier = IopThread::PlanTier(perf_mask, android_mtvu);
 		const u32 threads_to_place = tier.threads_to_place;
 		if (tier.tier_fits)
 		{
@@ -5435,7 +5490,9 @@ void VMManager::SetEmuThreadAffinities()
 	// With MTVU off there is no VU thread to place, so GS inherits VU's slot when VU ranked
 	// higher — otherwise the faster core sits idle. Mirrors the desktop path's "steal vu's
 	// thread if mtvu is off". The IOP thread takes the first rank none of the others uses.
-	const IopThread::RankPlan ranks = IopThread::PlanRanks(g_android_affinity_mode, android_mtvu, iop_thread, s_processor_list.size());
+	// An IOP thread bound for the slow cores takes no rank from this list, which is fastest first.
+	const bool iop_takes_rank = iop_thread && GetIopThreadOutsideTierMask() == 0;
+	const IopThread::RankPlan ranks = IopThread::PlanRanks(g_android_affinity_mode, android_mtvu, iop_takes_rank, s_processor_list.size());
 	const int ee_rank = ranks.ee;
 	const int vu_rank = ranks.vu;
 	const int gs_rank = ranks.gs;
@@ -5522,10 +5579,9 @@ void VMManager::SetEmuThreadAffinities()
 		}
 		else if (GetIopThreadOutsideTierMask() != 0)
 		{
-			// Unpinned, with a tier too narrow for every thread that wants it: the IOP thread would float over the fast
-			// cores beside the EE, GS and VU1 threads (SetIopThreadAffinity says why that is wrong), so it is placed
-			// outside the tier. A host whose tier fits them all, or one with no IOP thread, gets no mask here and is
-			// left as it was.
+			// Unpinned: the IOP thread would float over the fast cores beside the EE, GS and VU1 threads
+			// (IopThread::SlowCoresMask says why that is wrong), so it is placed outside the tier. A host with no
+			// slower core, or with no IOP thread, gets no mask here and is left as it was.
 			SetIopThreadAffinity(0);
 		}
 		s_software_renderer_processor_list = {};
@@ -5561,7 +5617,8 @@ void VMManager::SetEmuThreadAffinities()
 	s_gs_tier_confined = false;
 
 	// steal vu's thread if mtvu is off; the IOP thread, when it runs beside the EE, takes the next slot
-	const IopThread::OrderedPlan plan = IopThread::PlanOrdered(s_processor_list.size(), mtvu, iop_thread);
+	// An IOP thread bound for the slow cores takes no slot from this list, which is fastest first.
+	const IopThread::OrderedPlan plan = IopThread::PlanOrdered(s_processor_list.size(), mtvu, iop_thread && GetIopThreadOutsideTierMask() == 0);
 	const u32 ee_index = s_processor_list[plan.ee];
 	const u32 vu_index = s_processor_list[plan.vu];
 	const u32 gs_index = s_processor_list[plan.gs];
@@ -5594,7 +5651,7 @@ void VMManager::SetEmuThreadAffinities()
 		if (iop_affinity != 0)
 			INFO_LOG("  IOP thread is on processor {} (0x{:x})", s_processor_list[plan.iop], iop_affinity);
 		else
-			INFO_LOG("  IOP thread is not pinned");
+			INFO_LOG("  IOP thread has no processor in this list");
 	}
 	SetIopThreadAffinity(iop_affinity);
 

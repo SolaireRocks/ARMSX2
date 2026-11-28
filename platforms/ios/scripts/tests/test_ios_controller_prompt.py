@@ -5,12 +5,11 @@ import unittest
 
 from ios_source import SWIFT, block, read, swift, without_comments
 
-# Still native on purpose: these already switch to a controller alert themselves, ask for text,
-# or live in the touch-only layout editor.
+# Still native on purpose: these already switch to a controller alert themselves or ask for text.
 NATIVE = {
     "PerGameSettingsPanel.swift", "CheatsPatchesManagerView.swift", "GameListView.swift",
     "BIOSListView.swift", "StorageSettingsView.swift", "VirtualPadSettingsView.swift",
-    "PadLayoutEditView.swift",
+    "PadEditorView.swift",
 }
 
 
@@ -26,7 +25,7 @@ class ControllerPromptDialogs(unittest.TestCase):
         self.assertEqual(native - NATIVE, set())
 
     def test_the_reset_button_asks_through_the_prompt(self):
-        button = block(without_comments(read(swift("NumberRow.swift"))),
+        button = block(without_comments(read(swift("ConfirmedSettingsResetButton.swift"))),
                        "struct ConfirmedSettingsResetButton")
         self.assertIn("ControllerPrompt.shared.ask(", button)
         self.assertNotIn(".confirmationDialog(", button)

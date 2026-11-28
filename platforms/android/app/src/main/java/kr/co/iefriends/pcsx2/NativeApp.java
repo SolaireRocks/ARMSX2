@@ -10,8 +10,6 @@ import android.os.Looper;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.os.VibratorManager;
-import android.system.Os;
-import android.system.OsConstants;
 import android.view.InputDevice;
 import android.view.Surface;
 
@@ -23,32 +21,19 @@ import java.io.File;
 import java.lang.ref.WeakReference;
 
 public class NativeApp {
+	// One core for every kernel page size: the core reads the page size when it loads.
 	static {
-		String libraryName = selectNativeLibraryName();
 		try {
-			System.loadLibrary(libraryName);
+			System.loadLibrary("emucore");
 			hasNoNativeBinary = false;
-			System.out.println("PCSX2_LOAD " + libraryName + " pageSize=" + getRuntimePageSize());
+			System.out.println("PCSX2_LOAD emucore");
 		} catch (UnsatisfiedLinkError e) {
 			hasNoNativeBinary = true;
-			System.err.println("PCSX2_LOAD_FAILED " + libraryName + ": " + e.getMessage());
+			System.err.println("PCSX2_LOAD_FAILED emucore: " + e.getMessage());
 		}
 	}
 
 	public static boolean hasNoNativeBinary;
-
-	private static long getRuntimePageSize() {
-		try {
-			long pageSize = Os.sysconf(OsConstants._SC_PAGESIZE);
-			return pageSize > 0 ? pageSize : 4096;
-		} catch (Throwable ignored) {
-			return 4096;
-		}
-	}
-
-	private static String selectNativeLibraryName() {
-		return getRuntimePageSize() >= 16384 ? "emucore_16k" : "emucore_4k";
-	}
 
 
 	protected static WeakReference<Context> mContext;
@@ -160,6 +145,13 @@ public class NativeApp {
 	/** fps, speed, thread usage and frame times as JSON. {"valid":false} with no VM. */
 	public static native String getPerfSnapshot();
 
+	/**
+	 * Live clock state as JSON: per-core current/rated/policy kHz and governor, GPU current and
+	 * maximum clock with its governor, and the thermal zones. Works with no game running, and
+	 * unlike the perf snapshot the policy fields do not depend on load. File reads only.
+	 */
+	public static native String getPowerSnapshot();
+
 	// ADPF (PerformanceHintManager): hint the OS to clock the EE/GS threads' cores up toward
 	// the frame deadline instead of the DVFS governor under-clocking emulation. Applies live;
 	// no-op below API 33. Persisted app-side (pref "ui.adpf") and re-applied at startup.
@@ -182,6 +174,11 @@ public class NativeApp {
 	 * is running — settings still take effect on the next runVMThread
 	 * because they were pushed to the persistent base settings layer.
 	 *
+	 * With a VM running this queues the apply on the emulator's CPU thread and
+	 * returns without waiting for it: a renderer-init setting can hold that thread
+	 * for seconds. Native calls made after it that also go through the CPU thread
+	 * (live GS pokes, OSD flags, pause and resume) run after the apply.
+	 *
 	 * Some settings need a VM restart (recompiler enables, EE cycle rate);
 	 * the UI layer should flag those.
 	 */
@@ -191,15 +188,11 @@ public class NativeApp {
 	 *  Save Log export. Used by the Joy-Con input diagnostic; no-ops if the console isn't open. */
 	public static native void emulog(String msg);
 
-	/**
-	 * Live GS-only reconfigure for a running VM. Reloads the whole EmuCore/GS
-	 * section from the base settings layer and pushes it to the GS thread via
-	 * MTGS::ApplySettings WITHOUT the heavier VMManager::ApplySettings (no
-	 * CPU/JIT rebuild). Call after pushing EmuCore/GS keys via setSetting() so
-	 * renderer / hardware-fix / upscaling-fix changes apply mid-game. No-op
-	 * when the GS is closed — the keys still take effect on next launch.
-	 */
-	public static native boolean applyGSSettingsLive();
+	/** True while the core has logs/emulog.txt open for writing. It opens the file when the app
+	 *  starts and again at the boot of each game after the first, and closes it when a game ends.
+	 *  A caller that wants to move the file must wait until this is false. */
+	public static native boolean isEmulogOpen();
+
 	public static native int reloadPatches();
 	public static native boolean reloadTextureReplacements();
 
@@ -323,6 +316,17 @@ public class NativeApp {
 
 	/** Why the last runVMThread could not boot, or "" when it did. */
 	public static native String getLastBootError();
+
+	/** The core's VMBootResult for the last runVMThread that could not boot, BOOT_RESULT_SUCCESS when it did. */
+	public static native int getLastBootResult();
+
+	// VMBootResult values (pcsx2/VMManager.h); native-lib.cpp asserts they match.
+	public static final int BOOT_RESULT_SUCCESS = 0;
+	public static final int BOOT_RESULT_FAILURE = 1;
+	/** No BIOS is set up, or the one that was is gone, and the BIOS folder has no other. */
+	public static final int BOOT_RESULT_BIOS_NOT_FOUND = 3;
+	/** The BIOS file is there but could not be read, or is not a PS2 BIOS. */
+	public static final int BOOT_RESULT_BIOS_NOT_USABLE = 4;
 
 	/** The cabinet controls (ARCADE_MODE_*) the core gives a game ID such as NM00004. */
 	public static native int arcadeModeForGameId(String gameId);
@@ -534,7 +538,8 @@ public class NativeApp {
 	/** Drop anything staged by {@link #gameIniBeginStage(String)}. */
 	public static native void gameIniClearStage();
 	/** Re-read the running game's INI into the core's game layer after rewriting it, so the
-	 *  commit that follows applies what the file says now. Applies nothing itself. */
+	 *  commit that follows applies what the file says now. Applies nothing itself. Queued on the
+	 *  CPU thread like {@link #commitSettings()}, ahead of that commit. */
 	public static native void reloadGameSettingsLayer();
 
 	/** What auto-tune changed for a game, one readable line each, then the steps it tried without
@@ -560,6 +565,21 @@ public class NativeApp {
 			com.armsx2.config.AutoTuneStore.INSTANCE.onCommitted(serial, section, key, value);
 		} catch (Throwable t) {
 			android.util.Log.e("ARMSX2", "onAutoTuneCommitted failed: " + section + "/" + key, t);
+		}
+	}
+	/** The output surface as auto-tune has to see it, pushed from EmulationSurface.applyOutputScale:
+	 *  [hwScaler] is the "Display Resolution (HW scaler)" in effect, an auto-tune trial included (0 = Screen,
+	 *  N = the short side is held to 448 * N), and [baseShortSide] the surface's short side in pixels before
+	 *  the setting shrinks it. */
+	public static native void setOutputScaleState(int hwScaler, int baseShortSide);
+	/** Called from native (the CPU thread) when auto-tune tries a display scale: [value] >= 0 is put in
+	 *  effect in place of the saved setting, -1 hands the surface back to it (AutoTuneStore.onDisplayScale).
+	 *  Nothing may escape: native makes no exception check beyond clearing one. */
+	public static void onAutoTuneDisplayScale(int value) {
+		try {
+			com.armsx2.config.AutoTuneStore.INSTANCE.onDisplayScale(value);
+		} catch (Throwable t) {
+			android.util.Log.e("ARMSX2", "onAutoTuneDisplayScale failed: " + value, t);
 		}
 	}
 	/** What the game database sets for a serial: one line per setting a per-game key can claim,
@@ -664,6 +684,10 @@ public class NativeApp {
 	}
 
 	private static void rumblePlayer(int pad, int largeMotor, int smallMotor) {
+		float low = Math.max(0f, Math.min(1f, largeMotor / 255f));   // low-frequency / large
+		float high = Math.max(0f, Math.min(1f, smallMotor / 255f));  // high-frequency / small
+		// A DualShock 3 under the USB takeover has no Android input device, so it is found by port.
+		if (com.armsx2.input.UsbRumble.INSTANCE.rumbleDualShock3(pad, usbMotorLevel(low), usbMotorLevel(high))) return;
 		int devId = com.armsx2.input.PadRouter.INSTANCE.deviceIdForPort(pad);
 		// Nothing has claimed this slot yet: deal out the pads nobody has spoken for, rather
 		// than guessing. "The pad you last touched" names the SAME controller for every port,
@@ -678,8 +702,6 @@ public class NativeApp {
 		// A player with no controller and no touch controls has nothing to buzz.
 		final int touchPad = com.armsx2.ui.touch.TouchControls.playerPort;
 		if (devId < 0 && pad != touchPad) return;
-		float low = Math.max(0f, Math.min(1f, largeMotor / 255f));   // low-frequency / large
-		float high = Math.max(0f, Math.min(1f, smallMotor / 255f));  // high-frequency / small
 		vibratePlayer(pad, devId, low, high, RUMBLE_MS, pad == touchPad);
 	}
 
@@ -782,12 +804,7 @@ public class NativeApp {
 				// controller, the motors the input API offers for it are fiction; this is the
 				// hardware itself, and it carries BOTH motors independently.
 				com.armsx2.input.UsbRumble.Pad usb = com.armsx2.input.UsbRumble.INSTANCE.padFor(dev);
-				if (usb != null) {
-					float scale = (Float.isFinite(sHapticScale) && sHapticScale >= 0f) ? sHapticScale : 1f;
-					int l = Math.round(Math.min(1f, low * scale) * 255f);
-					int h = Math.round(Math.min(1f, high * scale) * 255f);
-					if (usb.rumble(Math.max(0, l), Math.max(0, h))) return false;
-				}
+				if (usb != null && usb.rumble(usbMotorLevel(low), usbMotorLevel(high))) return false;
 				drove = driveMotors(motorsOf(dev), low, high, combined, ms);
 			}
 
@@ -863,6 +880,12 @@ public class NativeApp {
 	 *  "Vibration Strength" slider tames or boosts all of it. Set from Kotlin
 	 *  (ControllerMappings.setHapticIntensity) live and at app start. */
 	public static volatile float sHapticScale = 1.0f;
+
+	/** A motor level 0..1 scaled by [sHapticScale], as the 0..255 a pad driven over USB takes. */
+	private static int usbMotorLevel(float level) {
+		float scale = (Float.isFinite(sHapticScale) && sHapticScale >= 0f) ? sHapticScale : 1f;
+		return Math.max(0, Math.round(Math.min(1f, level * scale) * 255f));
+	}
 
 	/** Opt back in to buzzing THIS device when an external controller exposes no motor.
 	 *  Default false, which is the #433 behaviour: a phone in a pocket must not buzz for a
@@ -983,6 +1006,9 @@ public class NativeApp {
 	 *  for it (new VibratorManager + legacy API). Lets the Pad tab tell the user whether
 	 *  a missing rumble is a routing issue or the pad just isn't drivable by Android. */
 	public static String rumbleStatusForPort(int port) {
+		if (com.armsx2.input.UsbRumble.INSTANCE.drivesDualShock3(port)) {
+			return "Player " + (port + 1) + ": DualShock 3 (USB). Rumble OK (driven directly over USB, 2 motors)";
+		}
 		int devId = com.armsx2.input.PadRouter.INSTANCE.deviceIdForPort(port);
 		boolean mapped = devId >= 0;
 		if (devId < 0) devId = com.armsx2.input.PadRouter.INSTANCE.fallbackDeviceIdForPort(port);
@@ -1026,10 +1052,6 @@ public class NativeApp {
 	 *  display swap, so emulation keeps running at 100% speed while the
 	 *  on-screen FPS is limited. Applies live. */
 	public static native void setFpsCap(int fps);
-	/** Per-region emulated PS2 vsync rate (NTSC / PAL Hz), applied live without a
-	 *  restart — recomputes the vsync pacer + target speed. Parks the VM briefly
-	 *  (keeps audio alive), so call it off the UI thread (via LiveGsApplyQueue). */
-	public static native void applyFramerateLive(float ntsc, float pal);
 	/** Frame skip: present 1 frame, skip the next N (0 = off). Display-only
 	 *  throttle; applies live. */
 	public static native void setFrameSkip(int skip);
@@ -1039,6 +1061,11 @@ public class NativeApp {
 
 	/** Top-align the render in a LANDSCAPE window (foldables / clamshell controllers). */
 	public static native void setLandscapeRenderTop(boolean top);
+
+	/** Side-by-side VR for phone headsets: the game drawn once in each half of the screen.
+	 *  [sizePercent] 30..100 of each half, [distancePercent] and [heightPercent] -100..100 of the
+	 *  room left around the pictures. Applies live. */
+	public static native void setSideBySideVR(boolean enabled, int sizePercent, int distancePercent, int heightPercent);
 
 	/** Pixels to keep clear at the top of a PORTRAIT render for a punch-hole/notch camera. Taken
 	 *  from the window's display cutout; 0 on devices without one. Only affects portrait
@@ -1067,10 +1094,18 @@ public class NativeApp {
 	 *  instead of OpenGL. The decision needs the driver-bug database (keyed on a parsed driver
 	 *  revision), which lives natively, so the app supplies the strings rather than the verdict. */
 	public static native void setAutoRendererGpuStrings(String vendor, String renderer, String version);
+	/** The first instruction set extension this build was compiled for that the CPU lacks
+	 *  ("the dot product instructions", ...), or null if it has them all. Callable before the core
+	 *  is initialized; the app must not start the core when it is non-null. */
+	public static native String missingCpuFeature();
 	/** Whether the driver list offers malisx2 for this device's GPU (CustomDriver.offersMaliSX2).
 	 *  Pushed once at startup. The core pairs it with the driver the open Vulkan device is on and
 	 *  posts the "get malisx2" OSD notice at game start when that driver is not malisx2. */
 	public static native void setMaliSX2Offered(boolean offered);
+	/** How the app names the installed malisx2 pack (CustomDriver.maliSX2Label), or "" when none is
+	 *  installed. Pushed with the per-game driver pick before each boot. The core's malisx2 notice
+	 *  says "installed but not selected" instead of "get it" when this is not empty. */
+	public static native void setMaliSX2InstalledPack(String name);
 	/** Affinity Control Mode: 0 off (scheduler decides), 1-6 EE/VU/GS priority orders,
 	 *  7 Performance Cores. Read when the VM boots — set it before runVMThread. */
 	public static native void setAffinityMode(int mode);
@@ -1171,6 +1206,8 @@ public class NativeApp {
 	 * Returns null if the file isn't a valid BIOS image.
 	 */
 	public static native BiosInfo getBiosInfoFromFd(int fd);
+	/** Whether the file is a PS1 BIOS. Takes ownership of fd, like getBiosInfoFromFd. */
+	public static native boolean isPs1BiosFromFd(int fd);
 
 	/**
 	 * Read enough of a PS2 disc image to extract its serial (e.g.
@@ -1209,6 +1246,9 @@ public class NativeApp {
 	 *  the card. The counter only ticks down while the VM runs, so it does NOT clear while paused. */
 	public static native boolean isMemcardBusy();
 	public static native boolean loadStateFromSlot(int slot);
+	/** Why the core refused the last state load (loadStateFromSlot, loadStateFromFile, loadAutosaveState,
+	 *  loadAutosaveStateAt), in the core's English; empty when the core did not refuse it. */
+	public static native String getLastStateLoadError();
 	/** 1 = loaded, 0 = transient refusal (retry), -1 = permanent failure. */
 	public static native int loadStateFromFile(String path);
 	public static native String getGamePathSlot(int slot);

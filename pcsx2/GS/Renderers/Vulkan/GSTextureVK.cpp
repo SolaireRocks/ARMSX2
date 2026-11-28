@@ -8,6 +8,7 @@
 #include "GS/Renderers/Vulkan/VKBuilders.h"
 
 #include "common/Assertions.h"
+#include "common/HostSys.h"
 #include "common/Console.h"
 #include "common/BitUtils.h"
 
@@ -86,7 +87,8 @@ std::unique_ptr<GSTextureVK> GSTextureVK::Create(Usage usage, Format format, int
 {
 	pxAssert(ValidateUsageAndFormat(usage, format));
 
-	const VkFormat vk_format = GSDeviceVK::GetInstance()->LookupNativeFormat(format);
+	const VkFormat vk_format = (usage & Usage::Stencil) ? VK_FORMAT_D32_SFLOAT_S8_UINT :
+	                                                       GSDeviceVK::GetInstance()->LookupNativeFormat(format);
 	VkImage image;
 	VmaAllocation allocation;
 	VkImageView view;
@@ -252,6 +254,48 @@ bool GSTextureVK::MakeUncompressed()
 	return true;
 }
 
+bool GSTextureVK::SwapStencilImage(GSTextureVK* o)
+{
+	if (!o || o == this || !IsDepthStencil() || (o->m_usage ^ m_usage) != Usage::Stencil ||
+		o->m_format != m_format || o->m_size.x != m_size.x || o->m_size.y != m_size.y ||
+		o->m_mipmap_levels != m_mipmap_levels || m_allocation == VK_NULL_HANDLE || o->m_allocation == VK_NULL_HANDLE)
+	{
+		return false;
+	}
+
+	SwapImages(o);
+	std::swap(m_usage, o->m_usage);
+	std::swap(m_vk_format, o->m_vk_format);
+	// The request is answered, and the spare going back to the pool asked for nothing.
+	ForgetStencilRequest();
+	o->ForgetStencilRequest();
+	return true;
+}
+
+void GSTextureVK::SwapImages(GSTextureVK* o)
+{
+	// Drops every binding of either texture, and the open pass if either is attached to it. Draws
+	// already recorded keep the views they were recorded with; those stay alive, under the other object.
+	GSDeviceVK* const dev = GSDeviceVK::GetInstance();
+	dev->UnbindTexture(this);
+	dev->UnbindTexture(o);
+
+	// Framebuffers are keyed by object, and linked into other objects' lists; rebuilt on next use.
+	DestroyFramebuffers(true);
+	o->DestroyFramebuffers(true);
+
+	std::swap(m_image, o->m_image);
+	std::swap(m_allocation, o->m_allocation);
+	std::swap(m_view, o->m_view);
+	std::swap(m_stencil_view, o->m_stencil_view);
+	std::swap(m_layout, o->m_layout);
+	std::swap(m_uncompressed, o->m_uncompressed);
+	std::swap(m_use_fence_counter, o->m_use_fence_counter);
+	std::swap(m_state, o->m_state);
+	std::swap(m_clear_value, o->m_clear_value);
+	std::swap(m_needs_mipmaps_generated, o->m_needs_mipmaps_generated);
+}
+
 std::unique_ptr<GSTextureVK> GSTextureVK::Adopt(
 	VkImage image, Usage usage, Format format, int width, int height, int levels, VkFormat vk_format)
 {
@@ -300,6 +344,22 @@ void GSTextureVK::DestroyFramebuffers(bool defer)
 	m_framebuffers.clear();
 }
 
+VkImageView GSTextureVK::GetStencilView()
+{
+	if (m_stencil_view != VK_NULL_HANDLE || m_vk_format != VK_FORMAT_D32_SFLOAT_S8_UINT)
+		return m_stencil_view;
+
+	const VkImageViewCreateInfo vci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, m_image,
+		VK_IMAGE_VIEW_TYPE_2D, m_vk_format, s_identity_swizzle, {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1}};
+	const VkResult res = vkCreateImageView(GSDeviceVK::GetInstance()->GetDevice(), &vci, nullptr, &m_stencil_view);
+	if (res != VK_SUCCESS)
+	{
+		LOG_VULKAN_ERROR(res, "vkCreateImageView (stencil) failed: ");
+		m_stencil_view = VK_NULL_HANDLE;
+	}
+	return m_stencil_view;
+}
+
 void GSTextureVK::Destroy(bool defer)
 {
 	GSDeviceVK::GetInstance()->UnbindTexture(this);
@@ -314,6 +374,15 @@ void GSTextureVK::Destroy(bool defer)
 		else
 			vkDestroyImageView(GSDeviceVK::GetInstance()->GetDevice(), m_view, nullptr);
 		m_view = VK_NULL_HANDLE;
+	}
+
+	if (m_stencil_view != VK_NULL_HANDLE)
+	{
+		if (defer)
+			GSDeviceVK::GetInstance()->DeferImageViewDestruction(m_stencil_view);
+		else
+			vkDestroyImageView(GSDeviceVK::GetInstance()->GetDevice(), m_stencil_view, nullptr);
+		m_stencil_view = VK_NULL_HANDLE;
 	}
 
 	// If we don't have device memory allocated, the image is not owned by us (e.g. swapchain)
@@ -707,7 +776,7 @@ void GSTextureVK::TransitionSubresourcesToLayout(
 	VkImageAspectFlags aspect;
 	if (IsDepthStencil())
 	{
-		aspect = g_gs_device->Features().stencil_buffer ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) :
+		aspect = HasStencilAspect() ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) :
 		                                                  VK_IMAGE_ASPECT_DEPTH_BIT;
 	}
 	else
@@ -1131,7 +1200,9 @@ void GSDownloadTextureVK::Flush()
 	}
 	else
 	{
+		const u64 block_start = GetCPUTicks();
 		GSDeviceVK::GetInstance()->WaitForFenceCounter(m_copy_fence_counter);
+		GSDeviceVK::GetInstance()->NoteReadbackBlock(GetCPUTicks() - block_start);
 	}
 }
 

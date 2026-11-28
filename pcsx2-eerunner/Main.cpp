@@ -66,6 +66,7 @@
 #include "pcsx2/Achievements.h"
 #include "pcsx2/DebugTools/Debug.h"
 #include "pcsx2/GS/GS.h"
+#include "pcsx2/R5900IssueModel.h"
 #include "pcsx2/MTGS.h"
 #include "pcsx2/Host.h"
 #include "pcsx2/INISettingsInterface.h"
@@ -79,6 +80,7 @@
 #include "pcsx2/Memory.h"
 #include "pcsx2/R5900.h"
 #include "pcsx2/SIO/Pad/Pad.h"
+#include "pcsx2/SIO/Pad/PadScript.h"
 #include "pcsx2/EECycleRate.h"
 #include "pcsx2/VMManager.h"
 #include "pcsx2/VUmicro.h"
@@ -86,6 +88,7 @@
 // --statereport decode targets
 #include "pcsx2/CDVD/CDVD.h"
 #include "pcsx2/Counters.h"
+#include "pcsx2/GameDatabase.h"
 #include "pcsx2/Gif_Unit.h"
 #include "pcsx2/IopCounters.h"
 #include "pcsx2/MTVU.h"
@@ -93,6 +96,11 @@
 #include "pcsx2/Vif_Dma.h"
 
 #include "pcsx2/ee_divtrace.h"
+#ifndef XXH_versionNumber
+#define XXH_STATIC_LINKING_ONLY 1
+#define XXH_INLINE_ALL 1
+#include <xxhash.h>
+#endif
 
 #if defined(ARCH_ARM64)
 #include "pcsx2/arm64/iR5900-arm64.h"
@@ -175,6 +183,9 @@ static MemorySettingsInterface s_settings_interface;
 // Parsed command-line state, read by the CPU thread.
 static RunMode s_mode = RunMode::None;
 static std::string s_iso_path;
+static bool s_no_disc = false;            // --nodisc: boot the BIOS with the tray empty, then load the savestate
+static std::string s_gamedb_serial;       // --gamedb <serial>[:<crc>]: run the --nodisc boot under this game's GameDB entry
+static uint32_t s_gamedb_crc = 0;
 static std::string s_savestate_path;
 static uint32_t s_frames = 300;
 static bool s_no_console = false;
@@ -861,6 +872,13 @@ struct HostAction
 static std::vector<HostAction> s_host_actions;
 static std::vector<std::string> s_host_actions_pending; // delivered at the next vsync
 
+// --pad-script <file> / --pad-record <file>: a pad script played, or the pad input recorded, from the savestate load of
+// a liverun (PadScript.h). --frame-hashes <file>: one line per frame of hashes of the machine's state, for comparing
+// two runs of the same script.
+static std::string s_pad_script_path;
+static std::string s_pad_record_path;
+static std::string s_frame_hashes_path;
+
 // Work posted with Host::RunOnCPUThread. Tasks run outside the lock, so one that posts more cannot deadlock.
 static void DrainCpuThreadTasks()
 {
@@ -994,6 +1012,7 @@ static void PrintCommandLineHelp(const char* progname)
 	std::fprintf(stderr, "  --localize / --repro: aliases of --stepdiff (the old jittery frame-boundary funnel was removed).\n");
 	std::fprintf(stderr, "  --selfcheck: Characterize run-to-run determinism (interp only). Expected to flag benign ~10-cycle\n");
 	std::fprintf(stderr, "               pause-point sampling jitter; use it to understand the noise floor, not as a gate.\n");
+	std::fprintf(stderr, "  --ee-charge-extra-per1024 <n>: scale every EE charge by (1024 + n) / 1024 (test hook builds)\n");
 	std::fprintf(stderr, "  --rec-fallback <groups>: comma-separated EE opcode groups to force through the INTERPRETER\n");
 	std::fprintf(stderr, "               instead of native codegen, with everything else still JIT. Bisects \"the EE JIT\n");
 	std::fprintf(stderr, "               miscomputes something\" down to one emitter family without a rebuild per hypothesis:\n");
@@ -1021,7 +1040,7 @@ static void PrintCommandLineHelp(const char* progname)
 	std::fprintf(stderr, "               write <prefix>fNNNNN.png every N frames from frame F. A visual oracle for a\n");
 	std::fprintf(stderr, "               bug whose only symptom is on screen: the PNG series is what a headless run\n");
 	std::fprintf(stderr, "               can be judged on.\n");
-	std::fprintf(stderr, "  --renderer <null|vk|ogl|sw>: GS renderer (default null). Use vk on Intel GPUs / boxes where\n");
+	std::fprintf(stderr, "  --renderer <null|nullhw|vk|ogl|sw>: GS renderer (default null). Use vk on Intel GPUs / boxes where\n");
 	std::fprintf(stderr, "               the auto-check declines Vulkan and the surfaceless GL path fails to open GS.\n");
 	std::fprintf(stderr, "  --statereport: load the savestate, print a field-level decode of every serialized timebase\n");
 	std::fprintf(stderr, "               (EE cycle/COP0 Count pair, rcnt bases, vsync phase, EE<->IOP skew, IOP counters,\n");
@@ -1047,6 +1066,11 @@ static void PrintCommandLineHelp(const char* progname)
 	std::fprintf(stderr, "  --savestate <file>: Savestate to load after Initialize (required).\n");
 	std::fprintf(stderr, "  --frames N: Number of frames to run (default 300).\n");
 	std::fprintf(stderr, "  --iso <file>: Game ISO/disc to mount (required so the savestate has its disc).\n");
+	std::fprintf(stderr, "  --nodisc: no disc in the tray; the game runs from the savestate's RAM until it reads the\n");
+	std::fprintf(stderr, "               disc. Without --gamedb the GameDB fixes do not apply. Not with --iso.\n");
+	std::fprintf(stderr, "  --gamedb <serial>[:<crc hex>]: with --nodisc, run under this game's serial and disc CRC, so its\n");
+	std::fprintf(stderr, "               GameDB fixes, game settings file and patches apply as they do with the disc\n");
+	std::fprintf(stderr, "               (e.g. SLUS-21050:BEBF8793; the serial and crc of a problem report's game).\n");
 	std::fprintf(stderr, "  --perf-jitdump: Emit a Linux perf jitdump (under EmuFolders::Cache) so `perf inject --jit`\n");
 	std::fprintf(stderr, "               resolves EE_/VU0_/VU1_/IOP_/VIF_ JIT block symbols. Profiling only; with --liverun it\n");
 	std::fprintf(stderr, "               also honors an explicit --renderer null. Requires a USE_PERF_JITDUMP build.\n");
@@ -1059,8 +1083,9 @@ static void PrintCommandLineHelp(const char* progname)
 	std::fprintf(stderr, "  --twin-label <name>: label stamped into the .twin header (e.g. armsx2-master / jit-transplant).\n");
 	std::fprintf(stderr, "  --twin-ram-at <frame>: also dump raw EE RAM+scratch at that frame (interp + jit passes) to\n");
 	std::fprintf(stderr, "               <prefix>.f<N>.{interp,jit}.bin, for offline page/region diffing across builds.\n");
-	std::fprintf(stderr, "  --dump-config <path>: boot far enough for GameDB to apply, write the EFFECTIVE EmuConfig INI,\n");
-	std::fprintf(stderr, "               and exit. Diff the two trees' dumps FIRST - config drift is the cheapest bug class.\n");
+	std::fprintf(stderr, "  --dump-config <path>: write the EFFECTIVE EmuConfig INI and exit. With --savestate the state is\n");
+	std::fprintf(stderr, "               loaded first, so the dump holds the GameDB fixes the game runs under. Diff the two\n");
+	std::fprintf(stderr, "               trees' dumps FIRST - config drift is the cheapest bug class.\n");
 	std::fprintf(stderr, "  --mkstate <out.p2s>: run --frames under the production JIT (from --savestate if given, else a\n");
 	std::fprintf(stderr, "               cold disc boot) and write a savestate. Bootstrap twindiff states on the WORKING\n");
 	std::fprintf(stderr, "               binary, positioned BEFORE the corrupting computation (e.g. before a level load).\n");
@@ -1078,6 +1103,10 @@ static void PrintCommandLineHelp(const char* progname)
 	std::fprintf(stderr, "               list: Mute, IncreaseVolume, DecreaseVolume, ToggleTurbo, ToggleSlowMotion, SwapMemCards ...) at\n");
 	std::fprintf(stderr, "               frame N, from the CPU thread, as the input manager does for a bound key, with the pause hold of the\n");
 	std::fprintf(stderr, "               frame-by-frame liverun let go, as a running VM has none. Repeatable.\n");
+	std::fprintf(stderr, "  --pad-script <file>: in a --liverun, play this pad script (SIO/Pad/PadScript.h), frame 0 at the savestate load.\n");
+	std::fprintf(stderr, "  --pad-record <file>: in a --liverun, record the pad input as a pad script, frame 0 at the savestate load.\n");
+	std::fprintf(stderr, "  --frame-hashes <file>: in a --liverun, write one line per frame: frame, EE cycle, hashes of the EE registers,\n");
+	std::fprintf(stderr, "               EE RAM and scratchpad, IOP RAM, VU0 and VU1 memory. Two runs from one state compare line by line.\n");
 	std::fprintf(stderr, "  --iop-assert-log: an IOP thread ownership assert (a Devel build's IOP_SIDE_ASSERT/EE_SIDE_ASSERT) logs\n");
 	std::fprintf(stderr, "               the first violation at each site and the run goes on, instead of stopping at the first. The\n");
 	std::fprintf(stderr, "               IOPTHREAD: line at the end of the run says how many there were.\n");
@@ -1371,23 +1400,12 @@ bool EERunner::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 			else if (CHECK_ARG("--vuaot-sync"))
 			{
 				// The vu-aot tier's deterministic mode: every background compile is waited
-				// for and published where it was asked for (the synchronous tier's timing),
-				// so two runs compile the same things at the same dispatches.
+				// for and built into a tiered body where it was asked for, so two runs
+				// compile the same things at the same dispatches.
 #if defined(ARCH_ARM64) && defined(PCSX2_RECOMPILER_TESTS)
 				vuaot::live::SetSynchronous(true);
 #else
 				Console.Warning("--vuaot-sync needs an arm64 build with the recompiler test hooks.");
-#endif
-				continue;
-			}
-			else if (CHECK_ARG("--vuaot-no-install"))
-			{
-				// Loaded vu-aot sidecars are used as plans only: no saved region code is installed, the
-				// worker compiles every region again (the plan-only half, for A/B against the install).
-#if defined(ARCH_ARM64) && defined(PCSX2_RECOMPILER_TESTS)
-				vuaot::live::SetInstallEnabled(false);
-#else
-				Console.Warning("--vuaot-no-install needs an arm64 build with the recompiler test hooks.");
 #endif
 				continue;
 			}
@@ -1486,6 +1504,21 @@ bool EERunner::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 					return false;
 				}
 				s_host_actions.push_back({at.value(), std::string(StringUtil::StripWhitespace(argv[++i]))});
+				continue;
+			}
+			else if (CHECK_ARG_PARAM("--pad-script"))
+			{
+				s_pad_script_path = StringUtil::StripWhitespace(argv[++i]);
+				continue;
+			}
+			else if (CHECK_ARG_PARAM("--pad-record"))
+			{
+				s_pad_record_path = StringUtil::StripWhitespace(argv[++i]);
+				continue;
+			}
+			else if (CHECK_ARG_PARAM("--frame-hashes"))
+			{
+				s_frame_hashes_path = StringUtil::StripWhitespace(argv[++i]);
 				continue;
 			}
 			else if (CHECK_ARG_PARAM("--no-vm-vuaot-flips"))
@@ -1616,6 +1649,16 @@ bool EERunner::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 				s_iop_stats_every = v.value();
 				continue;
 			}
+			else if (CHECK_ARG_PARAM("--ee-charge-extra-per1024"))
+			{
+#ifdef PCSX2_RECOMPILER_TESTS
+				R5900::Issue::g_testExtraPer1024 = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
+				continue;
+#else
+				Console.Error("--ee-charge-extra-per1024 needs a build with the recompiler test hooks.");
+				return false;
+#endif
+			}
 			else if (CHECK_ARG_PARAM("--rec-fallback"))
 			{
 				const std::string_view list = StringUtil::StripWhitespace(argv[++i]);
@@ -1648,10 +1691,47 @@ bool EERunner::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 				else if (r == "vk" || r == "vulkan")       s_renderer = GSRendererType::VK;
 				else if (r == "ogl" || r == "gl" || r == "opengl") s_renderer = GSRendererType::OGL;
 				else if (r == "sw" || r == "software")     s_renderer = GSRendererType::SW;
+				else if (r == "nullhw")                    s_renderer = GSRendererType::NullHW;
 				else
 				{
-					Console.Error("--renderer expects one of: null, vk, ogl, sw");
+					Console.Error("--renderer expects one of: null, nullhw, vk, ogl, sw");
 					return false;
+				}
+				continue;
+			}
+			else if (CHECK_ARG("--nodisc"))
+			{
+				s_no_disc = true;
+				continue;
+			}
+			else if (CHECK_ARG_PARAM("--gamedb"))
+			{
+				std::string_view spec = StringUtil::StripWhitespace(std::string_view(argv[++i]));
+				std::string_view crc_text;
+				const size_t colon = spec.find(':');
+				if (colon != std::string_view::npos)
+				{
+					crc_text = spec.substr(colon + 1);
+					spec = spec.substr(0, colon);
+				}
+				if (spec.empty())
+				{
+					Console.Error("--gamedb expects <serial>[:<crc hex>], e.g. SLUS-21050:BEBF8793.");
+					return false;
+				}
+				s_gamedb_serial = StringUtil::toUpper(spec);
+				s_gamedb_crc = 0;
+				if (!crc_text.empty())
+				{
+					if (crc_text.starts_with("0x") || crc_text.starts_with("0X"))
+						crc_text.remove_prefix(2);
+					const std::optional<uint32_t> crc = StringUtil::FromChars<uint32_t>(crc_text, 16);
+					if (!crc.has_value())
+					{
+						Console.Error("--gamedb: the CRC after ':' must be hexadecimal, e.g. SLUS-21050:BEBF8793.");
+						return false;
+					}
+					s_gamedb_crc = crc.value();
 				}
 				continue;
 			}
@@ -1780,9 +1860,9 @@ bool EERunner::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 
 	if (s_savestate_path.empty())
 	{
-		// --dump-config only needs the disc mounted: GameDB keys off the serial,
-		// which is known right after Initialize. --mkstate can cold-boot the
-		// disc to CREATE the first state. Every other mode replays state.
+		// --dump-config can run without a state (it then dumps the boot-time config).
+		// --mkstate can cold-boot the disc to CREATE the first state. Every other mode
+		// replays state.
 		if (s_mode != RunMode::DumpConfig && s_mode != RunMode::MkState)
 		{
 			Console.Error("No savestate provided (use --savestate <file>).");
@@ -1830,6 +1910,31 @@ bool EERunner::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 		}
 	}
 
+	if (!s_gamedb_serial.empty() && !s_no_disc)
+	{
+		Console.Error("--gamedb needs --nodisc: with a disc, the disc names the game.");
+		return false;
+	}
+	if (s_no_disc)
+	{
+		if (!s_iso_path.empty())
+		{
+			Console.Error("--nodisc and --iso contradict each other: pass one.");
+			return false;
+		}
+		// The savestate's RAM holds the running game; it renders until its next disc read.
+		// GameDB fixes are keyed to the game's serial, which only a disc or --gamedb gives.
+		if (!s_gamedb_serial.empty() && !GameDatabase::findGame(s_gamedb_serial))
+		{
+			// A typo here would otherwise run silently without the fixes it was passed to get.
+			Console.ErrorFmt("--gamedb: serial '{}' is not in GameDB.", s_gamedb_serial);
+			return false;
+		}
+		params.source_type = CDVD_SourceType::NoDisc;
+		params.no_disc_serial = s_gamedb_serial;
+		params.no_disc_crc = s_gamedb_crc;
+		return true;
+	}
 	if (s_iso_path.empty())
 	{
 		Console.Error("No ISO provided (use --iso <file>); the savestate needs its disc mounted.");
@@ -4191,10 +4296,21 @@ static int RunMkState()
 // serialize the EFFECTIVE EmuConfig to an INI. The twindiff driver diffs the
 // two trees' dumps FIRST — config/GameDB drift (True Crime: guard-bit emulation
 // default-off at the time + three divergent GameIndex copies) explains a broken
-// game far more cheaply than any trace. Savestate optional: config keys off the disc
-// serial, known right after Initialize.
+// game far more cheaply than any trace. Savestate optional. GameDB fixes apply
+// only once the game's ELF is running (VMManager::HasBootedELF), so pass
+// --savestate to dump the config the game runs under; without one the dump
+// holds the boot-time config.
 static int RunDumpConfig()
 {
+	if (!s_savestate_path.empty())
+	{
+		Error error;
+		if (!VMManager::LoadState(s_savestate_path.c_str(), &error))
+		{
+			Console.ErrorFmt("dump-config: load failed: {}", error.GetDescription());
+			return EXIT_FAILURE;
+		}
+	}
 	INISettingsInterface ini(s_dumpcfg_path);
 	{
 		SettingsSaveWrapper wrap(ini);
@@ -5405,11 +5521,64 @@ static void StressStep(u32 frame)
 	}
 }
 
+// The machine's state at the end of a liverun frame, for --frame-hashes. Each part is hashed on its own, so a
+// comparison of two runs says which part moved first. The EE cycle is printed as it is.
+static void WriteFrameHashes(std::FILE* out, u32 frame)
+{
+	// With MTVU the VU1 thread may still be running the frame's last program; VU1 memory is read once it is idle.
+	if (THREAD_VU1)
+		vu1Thread.WaitVU();
+	const u64 regs = ee_divtrace::FingerprintCpu();
+	const u64 ee_ram = ee_divtrace::HashMemory();
+	const u64 iop_ram = iopMem ? XXH3_64bits(iopMem->Main, Ps2MemSize::IopRam) : 0;
+	const u64 vu0 = XXH3_64bits_withSeed(VU0.Mem, VU0_MEMSIZE, XXH3_64bits(VU0.Micro, VU0_PROGSIZE));
+	const u64 vu1 = XXH3_64bits_withSeed(VU1.Mem, VU1_MEMSIZE, XXH3_64bits(VU1.Micro, VU1_PROGSIZE));
+	std::fprintf(out, "%u %llu %016llx %016llx %016llx %016llx %016llx\n", frame,
+		static_cast<unsigned long long>(cpuRegs.cycle), static_cast<unsigned long long>(regs),
+		static_cast<unsigned long long>(ee_ram), static_cast<unsigned long long>(iop_ram),
+		static_cast<unsigned long long>(vu0), static_cast<unsigned long long>(vu1));
+}
+
 static int RunLiveRun()
 {
 	Error error;
 	if (!ValidateEeRateScript())
 		return EXIT_FAILURE;
+
+	if (!s_pad_script_path.empty())
+	{
+		std::optional<std::string> text = FileSystem::ReadFileToString(s_pad_script_path.c_str());
+		std::vector<PadScript::Event> events;
+		std::string parse_error;
+		if (!text.has_value() || !PadScript::ParseScript(*text, &events, &parse_error))
+		{
+			Console.ErrorFmt("liverun: pad script '{}': {}", s_pad_script_path, text.has_value() ? parse_error : "cannot read it");
+			return EXIT_FAILURE;
+		}
+		Console.WriteLn(fmt::format("LIVERUN: pad script '{}', {} events, last at frame {}", s_pad_script_path, events.size(),
+			events.empty() ? 0 : events.back().frame));
+		PadScript::StartScript(std::move(events), true);
+	}
+	if (!s_pad_record_path.empty())
+	{
+		std::string record_error;
+		if (!PadScript::StartRecording(s_pad_record_path, 0, true, &record_error))
+		{
+			Console.ErrorFmt("liverun: {}", record_error);
+			return EXIT_FAILURE;
+		}
+	}
+	std::FILE* frame_hashes = nullptr;
+	if (!s_frame_hashes_path.empty())
+	{
+		frame_hashes = FileSystem::OpenCFile(s_frame_hashes_path.c_str(), "wb", &error);
+		if (!frame_hashes)
+		{
+			Console.ErrorFmt("liverun: --frame-hashes: {}", error.GetDescription());
+			return EXIT_FAILURE;
+		}
+		std::fprintf(frame_hashes, "# frame ee_cycle ee_regs ee_ram iop_ram vu0_mem vu1_mem\n");
+	}
 
 	if (!VMManager::LoadState(s_savestate_path.c_str(), &error))
 	{
@@ -5548,6 +5717,8 @@ static int RunLiveRun()
 		while ((s_churn_every || s_stress) && VMManager::GetState() == VMState::Running)
 			VMManager::Execute();
 		rate.AfterFrame(frame_timer.Elapsed());
+		if (frame_hashes)
+			WriteFrameHashes(frame_hashes, f + 1);
 		if (s_churn_every && ((f + 1) % s_churn_every) == 0)
 			s_churn_pending = true;
 		if (s_stress)
@@ -5667,6 +5838,12 @@ static int RunLiveRun()
 	}
 
 	s_liverun_done.store(true, std::memory_order_relaxed);
+	if (frame_hashes)
+		std::fclose(frame_hashes);
+	if (!s_pad_record_path.empty())
+		Console.WriteLn(fmt::format("LIVERUN: pad recording: {}", PadScript::StopRecording()));
+	if (!s_pad_script_path.empty())
+		Console.WriteLn(fmt::format("LIVERUN: pad script at the end: {}", PadScript::StatusJson()));
 	storm_stop.store(true, std::memory_order_relaxed);
 	if (stormthread.joinable())
 		stormthread.join();

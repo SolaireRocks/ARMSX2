@@ -30,6 +30,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Text
 import androidx.compose.runtime.mutableStateOf
@@ -53,6 +54,7 @@ import com.armsx2.BuildConfig
 import com.armsx2.EmuState
 import com.armsx2.FilenameParser
 import com.armsx2.GameInfo
+import com.armsx2.LegacyGpuCache
 import com.armsx2.MemoryCardBackup
 import com.armsx2.PlayTime
 import com.armsx2.i18n.str
@@ -231,13 +233,13 @@ open class MainActivityRuntime : ComponentActivity() {
             prefs.edit { putStringSet(KEY_ROMS_DIRS_WITHOUT_SUBFOLDERS, updated) }
         }
 
-        // Default backend is "auto" — emucore's GSUtil::GetPreferredRenderer
-        // picks at runtime per device. The setup wizard no longer asks; the
-        // in-game overlay's Renderer tab is where users override (OpenGL /
-        // Software cycle, plus Mali/Adreno-specific paths once those land).
+        // Default backend is "vulkan", the same as Settings' default; the
+        // saved settings replace it at launch. "auto" lets emucore's
+        // GSUtil::GetPreferredRenderer pick per device. The setup wizard does
+        // not ask; the Renderer tab is where users override.
         // `upscale` (1.0..5.0) still persists; it's exposed in the in-game
         // overlay's Renderer tab.
-        val renderer = mutableStateOf("auto")
+        val renderer = mutableStateOf("vulkan")
         val upscale = androidx.compose.runtime.mutableFloatStateOf(1.0f)
 
         /** Active custom Vulkan driver id (matches `CustomDriver.InstalledDriver.id`).
@@ -728,24 +730,28 @@ open class MainActivityRuntime : ComponentActivity() {
         private const val PAD_CODE_TRIANGLE = 100
         private const val PAD_CODE_CROSS = 96
 
-        /** How long to keep the combo held. Titles probe it at very different points — some well
-         *  after the PS2 logo — so this deliberately spans the whole boot sequence. */
-        private const val AUTO_PROGRESSIVE_HOLD_MS = 30_000L
-        /// How often the synthetic Triangle+Cross hold is re-pressed. Must be well under a frame
-        /// budget's worth of pad polling so the game never samples a gap, and short enough that a
-        /// pad re-init can't swallow the whole hold.
+        /** Hard ceiling on the hold, from the first press: a full BIOS intro before the ELF plus the
+         *  post-ELF window below. Titles probe the combo at very different points, so this
+         *  deliberately spans the whole boot sequence. */
+        private const val AUTO_PROGRESSIVE_HOLD_MS = 60_000L
         // Achievement-progress capture cadence. The first wait lets RetroAchievements resolve the
         // set over the network after boot; the poll only exists so a process killed mid-session
         // still leaves a recent figure in the library. Neither is latency-sensitive.
         private const val ACHIEVEMENT_SNAPSHOT_FIRST_MS = 15_000L
         private const val ACHIEVEMENT_SNAPSHOT_POLL_MS = 120_000L
 
+        /// How often the synthetic Triangle+Cross hold is re-pressed. Must be well under a frame
+        /// budget's worth of pad polling so the game never samples a gap, and short enough that a
+        /// pad re-init can't swallow the whole hold.
         private const val AUTO_PROGRESSIVE_REASSERT_MS = 200L
-        /// Keep holding this long after the game's ELF starts, then let go — the 480p prompt is
-        /// checked at game start, and holding into the menus would fight the player. 8 s (up from 4)
-        /// gives margin for titles that probe a few seconds into the ELF, once past the intro logos;
-        /// a continuously-held button presents no fresh press edge, so it won't drive early menus.
-        private const val AUTO_PROGRESSIVE_POST_ELF_MS = 8_000L
+        /// Re-press only until the ELF has run this long, which covers the pad setup at boot. After
+        /// that the hold rests on the pad state alone, so a button the player presses and lets go
+        /// stays released instead of being pressed again under them.
+        private const val AUTO_PROGRESSIVE_REASSERT_POST_ELF_MS = 3_000L
+        /// Keep holding this long after the game's ELF starts, then let go. Criterion titles such as
+        /// Burnout 3 look for the combo well into their intro, after the publisher logos. A held
+        /// button presents no fresh press edge, so it does not drive the menus in the meantime.
+        private const val AUTO_PROGRESSIVE_POST_ELF_MS = 30_000L
 
         /** Pad writes are dropped while no VM exists (applyPadButton bails on !HasValidVM), so
          *  wait for boot rather than pressing into the void. Bounded so a failed boot can't spin. */
@@ -770,23 +776,24 @@ open class MainActivityRuntime : ComponentActivity() {
                     if (!NativeApp.hasActiveVM())
                         return@launch
                     held = true
-                    // Re-assert on a short interval rather than pressing once. The state itself
-                    // persists (Pad::SetControllerState), so a single press would mostly work — but
-                    // re-pressing cheaply survives the pad (re)init during boot ("Pad: DS2 Config
+                    // Re-assert on a short interval through boot rather than pressing once. The state
+                    // itself persists (Pad::SetControllerState), so a single press would mostly work,
+                    // but re-pressing cheaply survives the pad (re)init during boot ("Pad: DS2 Config
                     // Finished" lands after the VM goes active) with no gap for the game to sample.
                     //
-                    // Release shortly after the game's own ELF starts rather than blocking for the
-                    // full timeout: the 480p prompt is checked at game start, and continuing to jam
-                    // Triangle+Cross into a booted game would fight the player in the menus. CRC
-                    // goes non-zero exactly when the ELF is running, so it is the right edge to
-                    // watch. AUTO_PROGRESSIVE_HOLD_MS remains the hard ceiling.
+                    // Let go once the game's own ELF has run for AUTO_PROGRESSIVE_POST_ELF_MS: holding
+                    // Triangle+Cross any longer would fight the player in the menus. CRC goes non-zero
+                    // exactly when the ELF is running, so it is the right edge to watch.
+                    // AUTO_PROGRESSIVE_HOLD_MS remains the hard ceiling.
                     var elapsed = 0L
                     var sinceElf = -1L
                     while (elapsed < AUTO_PROGRESSIVE_HOLD_MS) {
                         if (!NativeApp.hasActiveVM())
                             return@launch
-                        NativeApp.setPadButton(PAD_CODE_TRIANGLE, 0, true)
-                        NativeApp.setPadButton(PAD_CODE_CROSS, 0, true)
+                        if (sinceElf < AUTO_PROGRESSIVE_REASSERT_POST_ELF_MS) {
+                            NativeApp.setPadButton(PAD_CODE_TRIANGLE, 0, true)
+                            NativeApp.setPadButton(PAD_CODE_CROSS, 0, true)
+                        }
                         delay(AUTO_PROGRESSIVE_REASSERT_MS)
                         elapsed += AUTO_PROGRESSIVE_REASSERT_MS
                         val elfRunning = runCatching { NativeApp.getGameCRC() }.getOrNull()
@@ -918,7 +925,7 @@ open class MainActivityRuntime : ComponentActivity() {
                     else
                         NativeApp.runVMThread(m_szGamefile)
                     vmReturned = true
-                    if (!arcadeLaunch) noteBootFailure("bugreport.boot.message")
+                    if (!arcadeLaunch) noteBootFailure("bugreport.boot.message", biosAdvice = true)
                 } finally {
                     if (vmReturned) runCatching { com.armsx2.bugreport.BugReport.clearCrashMarker() }
                     instance?.let { com.armsx2.GameplayRecorder.onGameStoppedOrPaused(it.applicationContext) }
@@ -991,7 +998,7 @@ open class MainActivityRuntime : ComponentActivity() {
          *  to Player 1 still get it, so moving one of them to Player 2 later has a port to go to. */
         private fun connectedPadCount(): Int {
             val (pads, sawJoyCon) = connectedGamepads()
-            return pads.size + (if (sawJoyCon) 1 else 0)
+            return pads.size + (if (sawJoyCon) 1 else 0) + com.armsx2.input.PadRouter.directUsbPadCount()
         }
 
         /**
@@ -1022,19 +1029,31 @@ open class MainActivityRuntime : ComponentActivity() {
                 com.armsx2.arcade.ArcadeControls.apply(null)
             }
             // Shown with a "Report a problem" button, like any other game that fails to start.
-            noteBootFailure("arcade.error.boot")
+            noteBootFailure("arcade.error.boot", biosAdvice = false)
         }
 
         /**
          * After a VM thread returns: if the core says the game could not boot, show why and offer a
          * problem report. [messageKey] is the string that wraps the core's description. The marker
          * was never going to say anything about this, since nothing crashed.
+         *
+         * With [biosAdvice], a boot the core refused for want of a usable BIOS gets this app's own
+         * advice: the core's text for a missing BIOS describes the desktop app's folders and menus.
+         * Arcade launches go without it, since Arcade.prepare checks their BIOS before booting and
+         * the core's arcade text already says what to do.
          */
-        private fun noteBootFailure(messageKey: String) {
+        private fun noteBootFailure(messageKey: String, biosAdvice: Boolean) {
             val error = runCatching { NativeApp.getLastBootError() }.getOrNull().orEmpty()
             if (error.isBlank()) return
+            val result = runCatching { NativeApp.getLastBootResult() }.getOrDefault(NativeApp.BOOT_RESULT_FAILURE)
             runCatching {
-                com.armsx2.bugreport.BugReport.noteBootFailure(com.armsx2.i18n.I18n.get(messageKey).format(error))
+                val i18n = com.armsx2.i18n.I18n
+                val text = when {
+                    biosAdvice && result == NativeApp.BOOT_RESULT_BIOS_NOT_FOUND -> i18n.get("bugreport.boot.biosMissing")
+                    biosAdvice && result == NativeApp.BOOT_RESULT_BIOS_NOT_USABLE -> i18n.get("bugreport.boot.biosBad").format(error)
+                    else -> i18n.get(messageKey).format(error)
+                }
+                com.armsx2.bugreport.BugReport.noteBootFailure(text)
             }
         }
 
@@ -1121,8 +1140,15 @@ open class MainActivityRuntime : ComponentActivity() {
                 com.armsx2.config.ConfigStore.loadGlobal().output.customDriverId,
                 installedDrivers.map { it.id },
             )
-            customDriverId.value = pickedId
-            val picked = installedDrivers.firstOrNull { it.id == pickedId }
+            val (launchDriverSet, launchDriver) =
+                if (ctx != null) com.armsx2.LaunchExtras.resolveDriver(ctx, installedDrivers) else (false to null)
+            val picked = if (launchDriverSet) launchDriver else installedDrivers.firstOrNull { it.id == pickedId }
+            customDriverId.value = picked?.id
+            // The core's malisx2 notice needs to know whether the pack is installed, not only which
+            // driver this boot selected. A pack a launch extra just imported counts as installed.
+            com.armsx2.CustomDriver.pushInstalledMaliSX2(
+                if (picked != null && installedDrivers.none { it.id == picked.id }) installedDrivers + picked else installedDrivers
+            )
             // Turnip options (#719) go into the environment before the device is created.
             com.armsx2.CustomDriver.applyDriverEnv()
             if (ctx != null) {
@@ -1180,6 +1206,7 @@ open class MainActivityRuntime : ComponentActivity() {
                 val touchIsP2 = com.armsx2.ui.touch.TouchControls.touchPlayer.intValue == 1
                 // A pad pinned to Player 2 needs port 2 even on its own.
                 val twoPads = connectedPadCount() >= 2 || touchIsP2 ||
+                    com.armsx2.input.PadRouter.hasDirectUsbPad(1) ||
                     com.armsx2.input.PadRouter.player2Pinned(connectedGamepads().first)
                 NativeApp.setSetting("Pad2", "Type", "string", if (twoPads) "DualShock2" else "None")
                 if (twoPads) {
@@ -1259,6 +1286,8 @@ open class MainActivityRuntime : ComponentActivity() {
          * path that doesn't have a GameInfo (Swap/Boot Disc file picker).
          */
         fun launchGame(uri: String, info: GameInfo? = null, external: Boolean = false) {
+            // A launch from the app itself runs on the settings alone.
+            if (!external) com.armsx2.LaunchExtras.clear()
             if (uri.isBlank()) {
                 println("@@ANDROID_LAUNCH_REJECT@@ reason=blank_uri title=${info?.title ?: ""}")
                 return
@@ -1402,7 +1431,7 @@ open class MainActivityRuntime : ComponentActivity() {
                     armBugReportMarker(identifyDisc = false)
                     NativeApp.runVMThread(m_szGamefile)
                     vmReturned = true
-                    noteBootFailure("bugreport.boot.message")
+                    noteBootFailure("bugreport.boot.message", biosAdvice = true)
                 } finally {
                     if (vmReturned) runCatching { com.armsx2.bugreport.BugReport.clearCrashMarker() }
                     instance?.let { com.armsx2.GameplayRecorder.onGameStoppedOrPaused(it.applicationContext) }
@@ -1604,6 +1633,37 @@ open class MainActivityRuntime : ComponentActivity() {
          *  (the in-game menu) to the Activity-scoped ActivityResult launcher; the
          *  picker + native swap were intact but had no trigger after the monorepo
          *  UI migration, so Swap Disc silently did nothing. */
+        /** Puts [uri] in the drive of the running game: from the file picker, or from the discs
+         *  of this game in the library (DiscSwap). */
+        fun swapDiscTo(uri: String) {
+            // Swap the mounted disc instead of rebooting. The old path
+            // (restart()) booted the picked disc as a fresh VM, which
+            // dropped CodeBreaker/multi-disc hand-offs and never showed
+            // a "disc changed" notification. NativeApp.changeDisc keeps
+            // the running VM, cycles the tray so the game detects the
+            // new disc, and emits the on-screen "Disc changed to …" OSD.
+            // Runs off-thread since it parks the CPU thread and blocks.
+            println("@@ANDROID_SWAP_DISC@@ uri=${uri.take(240)}")
+            kotlin.concurrent.thread {
+                val ok = runCatching { NativeApp.changeDisc(uri) }.getOrDefault(false)
+                instance?.runOnUiThread {
+                    if (ok) {
+                        com.armsx2.ui.emulation.DiscSwap.noteMounted(uri)
+                        // changeDisc parks the VM to swap on the CPU
+                        // thread; unpause so the game runs and detects
+                        // the new disc (otherwise the screen sits frozen
+                        // on the paused frame).
+                        resume()
+                    } else {
+                        // Swap Disc is swap-only. If native rejected
+                        // the image it already restored the old disc,
+                        // so just resume the existing session.
+                        resume()
+                    }
+                }
+            }
+        }
+
         fun promptSwapDisc() {
             val activity = instance ?: return
             val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -2191,45 +2251,41 @@ open class MainActivityRuntime : ComponentActivity() {
         }
 
         /**
-         * Puts the APK's resources in the data folder for the core (shaders, the GameDB, fonts,
-         * fullscreenui, patches.zip, the controller DB, at <data folder>/resources), and on a new install
-         * of the app drops the regenerable GPU caches. Off the main thread, before the core starts.
+         * Puts the APK's resources in the data folder for the core (fonts, fullscreenui, patches.zip, the
+         * controller DB, at <data folder>/resources), copying only what is missing, and on a new install
+         * of the app drops the GPU cache files older builds left (LegacyGpuCache). Off the main thread,
+         * before the core starts.
          *
-         * The files kept in step with the APK are rewritten only when this install has not written them
-         * yet: the marker beside them names the install that did, and is written after a clean pass, so a
-         * failed one is retried at the next launch. A data folder shared by two installs gets the files
-         * of whichever started last.
+         * The GS shaders, the GameDB and our overrides are compiled into the core and not copied. Older
+         * builds rewrote their copies here on every update, and some phones then read the new files back
+         * empty until a reboot. Those copies are left in place: the core ignores them, and an older
+         * install sharing the data folder still reads them.
          */
         private fun ComponentActivity.prepareDataFolder() {
             val info = runCatching { packageManager.getPackageInfo(packageName, 0) }.getOrNull()
             val install = "$packageName ${BuildConfig.VERSION_CODE} ${BuildConfig.VERSION_NAME} ${info?.lastUpdateTime}"
             val root = assetCopyRoot(applicationContext)
 
-            val shipped = File(File(root, "resources"), ".install")
-            MainActivity.refreshShippedAssets = runCatching { shipped.readText() }.getOrNull() != install
-            MainActivity.copyFailures = 0
             copyAssetAll(applicationContext, "resources")
-            if (MainActivity.refreshShippedAssets && MainActivity.copyFailures == 0)
-                runCatching { shipped.writeText(install) }
 
-            // On any new install of the app, drop the regenerable GPU caches. The native caches carry
-            // their own build and driver stamps and discard themselves on a mismatch; this is the second
-            // line, for anything an older build wrote before those stamps existed. The marker lives in
-            // the data root beside the caches, not in this package's preferences: a data root shared by
-            // two installs is wiped whenever the other one last used it, and a data root that moved is
-            // wiped where it now is. The marker is written only after the wipe succeeded, so a failed
-            // wipe is retried on the next launch.
+            // On any new install of the app, drop what GPU caches from before the stamped format left
+            // (LegacyGpuCache). The current caches stay: each carries the stamps of what it depends on and
+            // discards itself on a mismatch, so a wipe here only made every game compile everything again
+            // after every update, and took the game list and catalog caches with it. The marker lives in
+            // the data root beside the caches, not in this package's preferences, and is written only
+            // after every legacy file went, so a failed pass is retried on the next launch.
             runCatching {
                 val cacheDir = File(root, "cache")
                 val marker = File(cacheDir, ".install")
                 val recorded = runCatching { marker.readText() }.getOrNull()
                 if (recorded != install) {
-                    val wiped = !cacheDir.exists() || cacheDir.deleteRecursively()
-                    if (wiped && cacheDir.mkdirs()) {
+                    val legacy = LegacyGpuCache.select(cacheDir.list()?.toList() ?: emptyList())
+                    val gone = legacy.all { name -> File(cacheDir, name).let { !it.exists() || it.deleteRecursively() } }
+                    if (gone && (cacheDir.isDirectory || cacheDir.mkdirs())) {
                         marker.writeText(install)
-                        android.util.Log.i("ARMSX2", "New install ($install): cleared GS shader/pipeline cache")
+                        android.util.Log.i("ARMSX2", "New install ($install): removed ${legacy.size} pre-stamp GPU cache files")
                     } else {
-                        android.util.Log.w("ARMSX2", "New install ($install): could not clear ${cacheDir.path}")
+                        android.util.Log.w("ARMSX2", "New install ($install): could not remove the pre-stamp GPU caches in ${cacheDir.path}")
                     }
                 }
             }
@@ -2289,33 +2345,7 @@ open class MainActivityRuntime : ComponentActivity() {
             try {
                 val intent = result.data
                 val uri = intent?.dataString ?: ""
-                if (uri.isNotEmpty()) {
-                    // Swap the mounted disc instead of rebooting. The old path
-                    // (restart()) booted the picked disc as a fresh VM, which
-                    // dropped CodeBreaker/multi-disc hand-offs and never showed
-                    // a "disc changed" notification. NativeApp.changeDisc keeps
-                    // the running VM, cycles the tray so the game detects the
-                    // new disc, and emits the on-screen "Disc changed to …" OSD.
-                    // Runs off-thread since it parks the CPU thread and blocks.
-                    println("@@ANDROID_SWAP_DISC@@ uri=${uri.take(240)}")
-                    kotlin.concurrent.thread {
-                        val ok = runCatching { NativeApp.changeDisc(uri) }.getOrDefault(false)
-                        instance?.runOnUiThread {
-                            if (ok) {
-                                // changeDisc parks the VM to swap on the CPU
-                                // thread; unpause so the game runs and detects
-                                // the new disc (otherwise the screen sits frozen
-                                // on the paused frame).
-                                resume()
-                            } else {
-                                // Swap Disc is swap-only. If native rejected
-                                // the image it already restored the old disc,
-                                // so just resume the existing session.
-                                resume()
-                            }
-                        }
-                    }
-                }
+                if (uri.isNotEmpty()) swapDiscTo(uri)
             } catch (_: Exception) { }
         }
     }
@@ -2343,6 +2373,15 @@ open class MainActivityRuntime : ComponentActivity() {
      *  asset copy, EmuFolders setup, JIT test prelude — must run once
      *  per process. */
     private var emucoreInitDone = false
+
+    /** The instruction set extension this APK was compiled for that the CPU lacks, or null.
+     *  The a11/a13/a15 APKs are built for ARMv8.2 with FP16 and DotProd; on a CPU without them
+     *  the core dies with SIGILL, often minutes into a game. When this is non-null the core is
+     *  never started and the app shows [CpuUnsupportedScreen] instead. */
+    private val missingCpuFeature: String? by lazy {
+        if (NativeApp.hasNoNativeBinary) null
+        else runCatching { NativeApp.missingCpuFeature() }.getOrNull()
+    }
 
     /** Latch for the debug-build auto-boot-to-BIOS path. Fires once per
      *  process from kickoffEmucoreInit's tail so JIT tests finish first,
@@ -2389,7 +2428,7 @@ open class MainActivityRuntime : ComponentActivity() {
      * flipped).
      */
     private fun kickoffEmucoreInit() {
-        if (emucoreInitDone) return
+        if (emucoreInitDone || missingCpuFeature != null) return
         // A chosen SD card or custom folder must be reachable before the core is pointed at it.
         // If it is not, hold init rather than fall back: falling back is how saves "vanished",
         // since the core then ran from app-private storage with a fresh, empty set of cards.
@@ -2427,9 +2466,10 @@ open class MainActivityRuntime : ComponentActivity() {
         runCatching { com.armsx2.config.ConfigStore.migrateAchievementsToSettings() }
         // Steer the renderer's Auto resolution. Vulkan HW on Adreno (tile-memory framebuffer-fetch
         // fast path), on any device whose GL driver cannot read the render target in-tile (OpenGL then
-        // flushes the tile on every self-referential draw), and on Mali Valhall v9 and v11 (G57/G68/
-        // G77/G78, G615/G715); other Mali stays on OpenGL, its fast path. The verdict is computed
-        // natively, from the driver-bug database and the Mali model table; here we only hand over the
+        // flushes the tile on every self-referential draw), and on Mali Valhall v9 (G57/G68/G77/G78),
+        // v10 (G310/G510/G610/G710), v11 (G615/G715) and Bifrost arch 7 (G31/G51/G52/G76); other
+        // Mali stays on OpenGL, its fast path. The
+        // verdict is computed natively, from the driver-bug database and the Mali model table; here we only hand over the
         // probed GL strings. Sets a native
         // flag GSUtil::GetPreferredRenderer reads before the GS starts, so an explicit GL/SW pick
         // still wins. Re-asserted each launch.
@@ -2621,7 +2661,7 @@ open class MainActivityRuntime : ComponentActivity() {
         }
     }
 
-    fun sendKeyAction(p_action: KeyEventType, p_keycode_in: Int, port: Int = 0, fromController: Boolean = true) {
+    fun sendKeyAction(p_action: KeyEventType, p_keycode_in: Int, port: Int = 0, fromController: Boolean = true, pressure: Int? = null) {
         // Any physical gamepad key event implies the user is on a
         // controller — latch the on-screen touch controls hidden until a
         // screen press flips them back on. Idempotent. Not for the phone's own volume keys
@@ -2650,6 +2690,7 @@ open class MainActivityRuntime : ComponentActivity() {
                 // buttons while the modifier is held; 0 (full press) otherwise.
                 pad_force = com.armsx2.ui.touch.TouchControls.pressureRangeFor(p_keycode)
             }
+            if (pressure != null) pad_force = com.armsx2.input.UsbPadInput.pressureRange(pressure)
             // KEYS bound to an analog stick code (d-pad-as-left-stick, or a button
             // bound to a "(send)" stick row): register the held deflection with the
             // merge layer so a stick MOTION event can't release it mid-hold.
@@ -2812,9 +2853,6 @@ open class MainActivityRuntime : ComponentActivity() {
         // any rumble or unlock sound can fire (both default to 1.0 = as authored until set here).
         ControllerMappings.syncHapticIntensity()
         ControllerMappings.syncRumbleFallback()
-        // Direct USB rumble for a PlayStation pad. Asks for USB permission only when one is
-        // actually attached, so nobody sees a prompt for a controller they do not own.
-        com.armsx2.input.UsbRumble.start(this)
         com.armsx2.input.UsbRumble.loadTakeover()
         // Player-slot pins, so a controller the user assigned by hand is on its slot
         // before the first button press rather than after it.
@@ -2823,6 +2861,7 @@ open class MainActivityRuntime : ComponentActivity() {
         // Seed the pad-router's multitap gate before any in-game input is dispatched, so
         // slot routing (2 vs 8 slots) is correct from the first controller event.
         com.armsx2.input.PadRouter.multitapEnabled = ControllerMappings.multitapEnabled()
+        com.armsx2.input.UsbRumble.start(this)
         // #394: watch for controller unplug / re-enumeration so a departed pad frees its slot (see
         // inputDeviceListener). Registered until onDestroy so a sleep/wake remove is caught even
         // while the activity is paused.
@@ -2967,7 +3006,8 @@ open class MainActivityRuntime : ComponentActivity() {
             // reliable system UI is genuinely needed: the setup wizard, the touch-layout
             // editor, and the unsupported-hardware error screens. (Previously `showLibrary`
             // and plain STOPPED forced the bar on for the whole library.)
-            val showSystemBars = !setupComplete.value ||
+            val showSystemBars = missingCpuFeature != null ||
+                !setupComplete.value ||
                 setupEditorVisible.value ||
                 eState.value == EmuState.RENDER_UNSUPPORTED ||
                 eState.value == EmuState.EMULATOR_UNSUPPORTED
@@ -3022,10 +3062,29 @@ open class MainActivityRuntime : ComponentActivity() {
                 launchPendingExternalGameIfReady()
             }
 
+            // The driver offer after an app update, looked for once the library is up: not during
+            // setup (its own driver page asks), and not on a launch straight into a game.
+            androidx.compose.runtime.LaunchedEffect(
+                setupComplete.value,
+                setupEditorVisible.value,
+                nativeReady.value,
+                eState.value,
+                pendingExternalLaunch.value,
+            ) {
+                if (setupComplete.value && !setupEditorVisible.value && nativeReady.value &&
+                    eState.value == EmuState.STOPPED && pendingExternalLaunch.value == null
+                ) {
+                    com.armsx2.DriverUpdateOffer.lookOnce(applicationContext)
+                }
+            }
+
             // Setup wizard runs once. After it persists prefs and flips
             // setupComplete the main emulator UI takes over. Re-entering
             // setup requires clearing app data (or wiping the prefs key).
-            if (!setupComplete.value || setupEditorVisible.value) {
+            val missingCpu = missingCpuFeature
+            if (missingCpu != null) {
+                CpuUnsupportedScreen(missingCpu)
+            } else if (!setupComplete.value || setupEditorVisible.value) {
                 com.armsx2.ui.onboarding.OnboardingScreen()
             } else if (setupComplete.value) {
                 // The chosen data folder could not be reached at startup (see waitForDataRoot).
@@ -3368,6 +3427,27 @@ open class MainActivityRuntime : ComponentActivity() {
                     com.armsx2.remoteplay.RemotePlayNoticeBanner()
                 }
             }
+            }
+        }
+    }
+
+    /** In place of everything else when this APK needs instructions the CPU lacks. */
+    @androidx.compose.runtime.Composable
+    private fun CpuUnsupportedScreen(missing: String) {
+        Box(Modifier
+            .fillMaxSize()
+            .background(Colors.surface.value)) {
+            Column(Modifier
+                .align(Alignment.Center)
+                .padding(24.dp)) {
+                Text(
+                    str("cpu.unsupported.title"), fontSize = 22.sp, color = Colors.pasx2_blue,
+                    modifier = Modifier.align(Alignment.CenterHorizontally)
+                )
+                Text(
+                    str("cpu.unsupported.body").format(missing), fontSize = 16.sp, color = Colors.pasx2_blue,
+                    modifier = Modifier.padding(top = 16.dp)
+                )
             }
         }
     }
@@ -4109,9 +4189,35 @@ open class MainActivityRuntime : ComponentActivity() {
     private fun padHeldKey(event: KeyEvent): Long =
         (event.deviceId.toLong() shl 32) or (event.keyCode.toLong() and 0xffffffffL)
 
-    /** Route one gameplay key edge directly from Activity dispatch to the native pad. [releaseOnly]: a
-     *  release of a key whose press reached the pad, sent while the game is paused or a menu has the
-     *  controller (see dispatchKeyEvent). */
+    private val usbPressureTargets = HashMap<Long, Pair<Int, Int>>()
+
+    /** Continuous pressure has no key edge: never re-fire a hotkey, macro or menu action. */
+    fun updateUsbButtonPressure(deviceId: Int, keyCode: Int) {
+        if (eState.value != EmuState.RUNNING || controllerDrivesFrontend()) return
+        val key = (deviceId.toLong() shl 32) or (keyCode.toLong() and 0xffffffffL)
+        val (port, target) = usbPressureTargets[key] ?: return
+        if (com.armsx2.input.PadRouter.portForDevice(deviceId) != port ||
+            ControllerMappings.targetForPhysical(keyCode, port) != target ||
+            ControllerMappings.isTurboTarget(target, port) || ControllerMappings.isLatchTarget(target, port) ||
+            com.armsx2.ui.touch.TouchControls.macroForPhysicalCode(keyCode) != null
+        ) return
+        val pressure = com.armsx2.input.UsbPadInput.pressureFor(deviceId, keyCode) ?: return
+        sendKeyAction(KeyEventType.KeyDown, target, port, pressure = pressure)
+    }
+
+    /** Also release motion if the pad is unplugged while the pause menu owns normal dispatch. */
+    fun releaseUsbPadInput(deviceId: Int) {
+        val port = com.armsx2.input.PadRouter.portForDevice(deviceId)
+        usbPressureTargets.keys.removeAll { (it shr 32).toInt() == deviceId }
+        analogPrevSent[port].keys.toList().forEach { NativeApp.setPadButtonForPort(port, it, 0, false) }
+        analogPrevSent[port].clear()
+        dpadOwnHeld[port].forEach { NativeApp.setPadButtonForPort(port, it, 0, false) }
+        dpadOwnHeld[port].clear()
+        triggerPadTargets[port].values.forEach { NativeApp.setPadButtonForPort(port, it, 0, false) }
+        triggerPadTargets[port].clear()
+    }
+
+    /** Route key edges through mappings and macros, including releases while a menu is open. */
     private fun dispatchGameplayKey(event: KeyEvent, releaseOnly: Boolean = false): Boolean {
         if (!releaseOnly && (eState.value != EmuState.RUNNING || controllerDrivesFrontend())) return false
         val type = when (event.action) {
@@ -4120,6 +4226,8 @@ open class MainActivityRuntime : ComponentActivity() {
             else -> return false
         }
         val physicalCode = event.keyCode
+        val usbKey = padHeldKey(event)
+        usbPressureTargets.remove(usbKey)
         if (physicalCode == KeyEvent.KEYCODE_UNKNOWN) return false
         if (type == KeyEventType.KeyDown) padHeldKeys.add(padHeldKey(event)) else padHeldKeys.remove(padHeldKey(event))
 
@@ -4144,20 +4252,22 @@ open class MainActivityRuntime : ComponentActivity() {
         }
 
         val target = ControllerMappings.targetForPhysical(physicalCode, port) ?: return false
-        // Pads that report a trigger BOTH ways (Odin 2 Portal and friends) synthesise a
-        // KEYCODE_BUTTON_L2/R2 key event partway through the pull. In analog-pressure mode that
-        // key would write a FULL press over the axis path's proportional value, snapping a
-        // half-pulled trigger to 100% — so the axis owns the pad state and the key event is
-        // dropped here. Only when this pad actually HAS a trigger axis on that side (else
-        // nothing would drive L2/R2 at all), and never when turbo or tap-to-hold is flagged on
-        // that target, since those act on key edges the axis path doesn't produce. The event is
-        // still consumed so it can't fall through to the frontend. See sendTrigger.
+        // Pads that report a trigger both as an axis and as a key send KEYCODE_BUTTON_L2/R2
+        // partway through the pull. The axis path already sends the bound control the
+        // proportional travel (sendTrigger), and this key would write a full press over it: a
+        // half-pulled trigger bound to a stick direction or a pressure button jumps to 100%
+        // (#674). Once that pad's axis has moved, its trigger keys are consumed here without
+        // touching the pad. Turbo and tap-to-hold targets keep the key, since they act on key
+        // edges the axis path does not produce. See TriggerAxisKeys.
         if (physicalCode == KeyEvent.KEYCODE_BUTTON_L2 || physicalCode == KeyEvent.KEYCODE_BUTTON_R2) {
-            val left = physicalCode == KeyEvent.KEYCODE_BUTTON_L2
-            if (ControllerMappings.isTriggerPressure(left, port) &&
-                !ControllerMappings.isTurboTarget(target, port) &&
-                !ControllerMappings.isLatchTarget(target, port) &&
-                deviceHasTriggerAxis(event.deviceId, left)
+            if (triggerAxisKeys.drop(
+                    event.deviceId,
+                    left = physicalCode == KeyEvent.KEYCODE_BUTTON_L2,
+                    down = type == KeyEventType.KeyDown,
+                    repeat = event.repeatCount > 0,
+                    needsKeyEdges = ControllerMappings.isTurboTarget(target, port) ||
+                        ControllerMappings.isLatchTarget(target, port),
+                )
             ) {
                 return true
             }
@@ -4170,7 +4280,11 @@ open class MainActivityRuntime : ComponentActivity() {
         if (ControllerMappings.isTurboTarget(target, port)) {
             handleTurbo(physicalCode, edge, target, port)
         } else {
-            sendKeyAction(edge, target, port, fromController)
+            val pressure = if (!ControllerMappings.isLatchTarget(target, port))
+                com.armsx2.input.UsbPadInput.pressureFor(event.deviceId, physicalCode) else null
+            if (pressure != null && type == KeyEventType.KeyDown)
+                usbPressureTargets[usbKey] = port to target
+            sendKeyAction(edge, target, port, fromController, pressure)
         }
         if (ControllerMappings.isHotkeyKeyOrModifier(physicalCode)) {
             if (type == KeyEventType.KeyDown) gameplayHotkeyKeysDown.add(physicalCode)
@@ -4396,7 +4510,10 @@ open class MainActivityRuntime : ComponentActivity() {
                         running || !saving -> "savestate.error.memcardBusyLong"
                         else -> "savestate.error.memcardBusy"
                     }
-                    runOnUiThread { com.armsx2.ui.WelcomeBanner.show(com.armsx2.i18n.I18n.get(key)) }
+                    val text = com.armsx2.i18n.I18n.get(key).let {
+                        if (key == "savestate.error.load") com.armsx2.ui.saves.withStateLoadReason(it) else it
+                    }
+                    runOnUiThread { com.armsx2.ui.WelcomeBanner.show(text) }
                 } else if (saving) {
                     onSaved?.let { cb -> runOnUiThread { cb() } }
                 }
@@ -6001,6 +6118,7 @@ open class MainActivityRuntime : ComponentActivity() {
      *  binder call and motion events arrive far too often to query per event, hence the cache. */
     private val axisPresenceCache = HashMap<Long, Boolean>()
     private fun deviceHasAxis(deviceId: Int, axis: Int): Boolean {
+        com.armsx2.input.UsbPadInput.hasAxis(deviceId, axis)?.let { return it }
         if (axis < 0) return false
         return axisPresenceCache.getOrPut((deviceId.toLong() shl 32) or (axis.toLong() and 0xffffffffL)) {
             runCatching { InputDevice.getDevice(deviceId)?.getMotionRange(axis) }.getOrNull() != null
@@ -6033,10 +6151,14 @@ open class MainActivityRuntime : ComponentActivity() {
     private val triggerHotkeyOwner = HashMap<Int, Boolean>()
     private val triggerPadTargets = Array(8) { HashMap<Int, Int>() }
 
+    /** Which L2/R2 key events duplicate a trigger axis; see dispatchGameplayKey. */
+    private val triggerAxisKeys = com.armsx2.input.TriggerAxisKeys()
+
     private fun sendTrigger(event: MotionEvent, left: Boolean, port: Int) {
         // -1 = no trigger axis on this side; its L2/R2 is a key event, key path owns it.
         val raw = triggerTravel(event, left)
         if (raw < 0f) return
+        if (raw > TRIGGER_DEAD) triggerAxisKeys.axisMoved(event.deviceId, left)
         val code = triggerKeyCode(left)
         val held = triggerHotkeyHeld[port]
         // Hysteresis: a held trigger stays held until it falls well below the press threshold.
@@ -6113,9 +6235,8 @@ open class MainActivityRuntime : ComponentActivity() {
             // direction has no pressure byte to soften, so it always tracks the travel.
             accumAnalog(target, out)
         } else {
-            // Unchanged from before the pressure option existed. What the option alters is
-            // whether the KEY path is allowed to overwrite this value (dispatchGameplayKey)
-            // and whether [shapeTrigger] applied a curve — never this write itself.
+            // The proportional travel, with the response curve when the pressure option is on
+            // ([shapeTrigger]). The pad's duplicate key event is dropped in dispatchGameplayKey.
             NativeApp.setPadButtonForPort(port, target, (out * 32767).toInt(), out > 0f)
         }
         if (out > 0f) triggerPadTargets[port][code] = target
@@ -6138,9 +6259,11 @@ open class MainActivityRuntime : ComponentActivity() {
             com.armsx2.ui.touch.TouchControls.refreshGamepadConnected()
         }
         override fun onInputDeviceChanged(deviceId: Int) {
+            triggerAxisKeys.forgetDevice(deviceId)
             com.armsx2.ui.touch.TouchControls.refreshGamepadConnected()
         }
         override fun onInputDeviceRemoved(deviceId: Int) {
+            triggerAxisKeys.forgetDevice(deviceId)
             com.armsx2.input.PadRouter.forgetDevice(deviceId)
             com.armsx2.ui.touch.TouchControls.refreshGamepadConnected()
         }
@@ -6252,6 +6375,7 @@ open class MainActivityRuntime : ComponentActivity() {
     }
 
     private fun handleExternalLaunchIntent(intent: Intent?) {
+        com.armsx2.LaunchExtras.take(intent)
         val raw = extractLaunchUri(intent) ?: return
         persistReadGrant(intent, raw)
         // Frontends (Cocoon/Daijisho/ES-DE) list the .cue, since that's the canonical disc

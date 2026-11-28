@@ -82,7 +82,7 @@ jobs:
           export VN="custom-$(git rev-parse --short=8 HEAD)"
           export OUT="$PWD/app/build/outputs/apk/custom/ARMSX2-Custom-${VN}.apk"
           echo "VN=$VN" >> "$GITHUB_ENV"
-          bash tools/ci-nightly-dualcore.sh
+          bash tools/ci-nightly.sh
 
       - name: Report signing certificate
         run: |

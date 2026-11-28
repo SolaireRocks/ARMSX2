@@ -67,11 +67,11 @@ enum BuiltInSettingsPreset: String, CaseIterable, Identifiable {
             settings.upscaleMultiplier == configuration.upscaleMultiplier &&
             settings.gameFixEnabled("OPHFlagHack") == configuration.ophFlagHack &&
             settings.emulationOnlyModeEnabled == configuration.emulationOnlyMode &&
-            settings.backgroundEnabledInSettings == configuration.showBackgroundInSettings
+            settings.appearance.backgroundEnabledInSettings == configuration.showBackgroundInSettings
         guard settingsMatch else { return false }
         guard self == .defaultPreset else { return true }
         return skinLibrary.selectedSkinID == VirtualPadSkin.armsx2Refresh.descriptorID &&
-            settings.virtualPadSkin == .armsx2Refresh
+            settings.controller.virtualPadSkin == .armsx2Refresh
     }
 
     @MainActor
@@ -82,7 +82,7 @@ enum BuiltInSettingsPreset: String, CaseIterable, Identifiable {
         if self == .defaultPreset {
             settings.resetAllDefaults()
             skinLibrary.selectSkin(id: VirtualPadSkin.armsx2Refresh.descriptorID)
-            settings.virtualPadSkin = .armsx2Refresh
+            settings.controller.virtualPadSkin = .armsx2Refresh
             ARMSX2Bridge.flushINISettings()
             return
         }
@@ -98,7 +98,7 @@ enum BuiltInSettingsPreset: String, CaseIterable, Identifiable {
         settings.upscaleMultiplier = configuration.upscaleMultiplier
         settings.setGameFix("OPHFlagHack", configuration.ophFlagHack)
         settings.emulationOnlyModeEnabled = configuration.emulationOnlyMode
-        settings.backgroundEnabledInSettings = configuration.showBackgroundInSettings
+        settings.appearance.backgroundEnabledInSettings = configuration.showBackgroundInSettings
     }
 
     private var configuration: Configuration {
@@ -199,7 +199,7 @@ enum BuiltInDynamicControlPreset: String, CaseIterable, Identifiable {
     }
 
     @MainActor
-    func isActive(settings: DynamicThumbstickSettings = .shared) -> Bool {
+    func isActive(settings: SettingsStore.DynamicThumbsticks = SettingsStore.shared.dynamicThumbsticks) -> Bool {
         func matches(_ lhs: Double, _ rhs: Double) -> Bool {
             abs(lhs - rhs) < 0.0001
         }
@@ -284,7 +284,7 @@ enum BuiltInDynamicControlPreset: String, CaseIterable, Identifiable {
     }
 
     @MainActor
-    func apply(settings: DynamicThumbstickSettings = .shared) {
+    func apply(settings: SettingsStore.DynamicThumbsticks = SettingsStore.shared.dynamicThumbsticks) {
         switch self {
         case .defaultPreset:
             settings.setLegacyThumbsticks(true)
@@ -366,5 +366,6 @@ enum BuiltInDynamicControlPreset: String, CaseIterable, Identifiable {
             settings.releaseFireWhenTouchEnds = true
             settings.fireReleaseDelay = 0
         }
+        PadLayoutPresetStore.shared.followGlobalStickMode()
     }
 }

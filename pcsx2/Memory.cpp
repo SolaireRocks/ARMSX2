@@ -159,6 +159,16 @@ bool SysMemory::AllocateMemoryMap()
 			std::fprintf(stderr, "@@JIT_FALLBACK@@ reason=ios_code_alloc_failed backend=interpreter\n");
 			std::fflush(stderr);
 		}
+		else if (DarwinMisc::VerifyCodeExecutes(s_code_memory, HostMemoryMap::CodeSize) == 0)
+		{
+			// Mapped but not executable: the recompiler would fault on its first block.
+			DarwinMisc::MunmapCodeDualMap(s_code_memory, HostMemoryMap::CodeSize);
+			s_code_memory = nullptr;
+			DarwinMisc::iPSX2_FORCE_EE_INTERP = 1;
+			Console.Warning("iOS code memory does not execute; continuing with interpreter providers");
+			std::fprintf(stderr, "@@JIT_FALLBACK@@ reason=exec_selftest_failed backend=interpreter\n");
+			std::fflush(stderr);
+		}
 		else
 		{
 			Console.WriteLn("@@P43_OFFSET@@ g_code_rw_offset=%ld rw_base=%p size=%zu",
@@ -397,6 +407,14 @@ void* SysMemory::GetDataFileHandle()
 	return s_data_memory_file_handle;
 }
 
+void SysMemory::ZeroData(void* ptr, size_t size)
+{
+	const size_t offset = static_cast<u8*>(ptr) - s_data_memory;
+	pxAssert(offset + size <= HostMemoryMap::MainSize);
+	if (!HostSys::DiscardSharedMemory(s_data_memory_file_handle, offset, size))
+		std::memset(ptr, 0, size);
+}
+
 bool memGetExtraMemMode()
 {
 	return s_extra_memory;
@@ -404,21 +422,9 @@ bool memGetExtraMemMode()
 
 void memSetExtraMemMode(bool mode)
 {
-#ifdef ARCH_ARM64
-	// The ARM64 EE recompiler sizes its LUT, recRAM, recRAMCopy and the
-	// manual_page/manual_counter arrays to Ps2MemSize::ExposedRam, as x86 does,
-	// but the 128MB map is only enabled with it for the Namco System 246/256
-	// boards, whose games need it. Elsewhere the option stays refused: a console
-	// game that works on 32MB is not the place to find out what else assumes it.
-	// The interpreter handles the 128MB map fine, so gate on the recompiler only.
-	if (mode && EmuConfig.Cpu.Recompiler.EnableEE && !Arcade::IsActive())
-	{
-		Console.Warning("Extended RAM (128MB) is not supported by the ARM64 EE recompiler; ignoring it. "
-						"Disable the EE recompiler if you need it.");
-		mode = false;
-	}
-#endif
-
+	// Both EE recompilers size their LUT, recRAM, recRAMCopy and the manual_page/manual_counter
+	// arrays to Ps2MemSize::ExposedRam and rebuild them when it changes, so the 128MB map runs
+	// on either of them as on the interpreter.
 	s_extra_memory = mode;
 
 	// update the amount of RAM exposed to the VM
@@ -1369,7 +1375,7 @@ void memReset()
 	s_dve_regs[0x7e] = 0x1C; // Status register. 0x1C seems to be the value it's expecting for everything being OK.
 
 	// BIOS is included in eeMem, so it needs to be copied after zeroing.
-	std::memset(eeMem, 0, sizeof(*eeMem));
+	SysMemory::ZeroData(eeMem, sizeof(*eeMem));
 	CopyBIOSToMemory();
 }
 
@@ -1391,8 +1397,8 @@ bool SaveStateBase::memFreeze(Error* error)
 
 	if (extra_memory != s_extra_memory)
 	{
-		Error::SetStringFmt(error, "Memory size mismatch, save state requires {}, but VM currently has {}.",
-			extra_memory ? "128MB" : "32MB", s_extra_memory ? "128MB" : "32MB");
+		Error::SetStringFmt(error, "Memory size mismatch, this state was saved with Extended RAM {} (RAM size {}).",
+			extra_memory ? "on" : "off", extra_memory ? "128MB" : "32MB");
 		return false;
 	}
 

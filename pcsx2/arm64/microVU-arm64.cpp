@@ -5,11 +5,10 @@
 // macros, so they come first.
 #include "vuaot/VuAotBackground.h"
 #include "vuaot/VuAotLive.h"
-#include "vuaot/VuAotPersist.h"
 #include "vuaot/VuAotRegion.h"
-#include "vuaot/VuAotTier.h"
 
 #include "microVU-arm64.h"
+#include "arm64/RecCrashReport-arm64.h"
 
 #include "microVU_ProgCache-arm64.h"
 #include "arm64/iCore-arm64.h"
@@ -448,12 +447,38 @@ void mVUinit(microVU& mVU, uint vuIndex)
 
 	mVU.index        =  vuIndex;
 	mVU.cop2         =  0;
+	mVU.place        =  0;
+	mVU.placeMicro   =  nullptr;
+	mVU.vuAotBails[0] = mVU.vuAotBails[1] = 0;
+	mVU.compileRoot  =  0;
+	mVU.compileDepth =  0;
+	mVU.compileFallsThrough = false;
+	mVU.chunk = {};
+	// Untouched pages of the slot array cost nothing.
+	if (vuIndex && !mVU.placeSlotStore)
+		mVU.placeSlotStore.reset(new u64[mVUplaceSlotCapacity]);
+	mVU.placeSlots     = mVU.placeSlotStore.get();
+	mVU.placeSlotsUsed = 0;
+	if (vuIndex && !mVU.chunkStore)
+		mVU.chunkStore = std::make_unique<mVUChunkStoreData>();
+	mVUchunkStoreClear(mVU);
 	mVU.vuMemSize    = (mVU.index ? 0x4000 : 0x1000);
 	mVU.microMemSize = (mVU.index ? 0x4000 : 0x1000);
 	mVU.progSize     = (mVU.index ? 0x4000 : 0x1000) / 4;
 	mVU.progMemMask  =  mVU.progSize-1;
 	mVU.cache        = vuIndex ? SysMemory::GetVU1Rec() : SysMemory::GetVU0Rec();
 	mVU.prog.x86end  = (vuIndex ? SysMemory::GetVU1RecEnd() : SysMemory::GetVU0RecEnd()) - (mVUcacheSafeZone * _1mb);
+
+	// Nothing is generated in the region yet; the first mVUreset emits the
+	// dispatchers. Pointers kept from a previous CPU thread session would aim
+	// into code memory that was released and mapped again zero-filled at the
+	// same address (Android ends the session with every game). mVUreset reads
+	// a null startFunct as "this VU has no dispatcher".
+	mVU.startFunct       = nullptr;
+	mVU.startFunctResume = nullptr;
+	mVU.startFunctXG     = nullptr;
+	mVU.resumeEntry      = nullptr;
+	mVU.resumeBlock      = nullptr;
 
 	mVU.regAlloc.reset(new microRegAlloc(mVU.index));
 
@@ -675,8 +700,8 @@ static void mVUdispatcherAB(mV)
 	// inline (mVUcompileFailedFlagBackup).
 
 	// mVUcleanUp logic inlined in this exit stub. The C++ helper (mVUcleanUpVU0/1)
-	// is only called on the rare bounds-violation path (program cache exhausted →
-	// reset). Cycle accounting and the EE-cycle-skip math (the common cost)
+	// is only called on the rare bounds-violation path (program cache exhausted,
+	// or the programs' memory or the placement slots at their bound → reset). Cycle accounting and the EE-cycle-skip math (the common cost)
 	// are emitted inline so dispatch costs no `bl` on the hot path.
 	//
 	// 1) Cycle accounting (always — both the normal and the reset path; see
@@ -725,14 +750,16 @@ static void mVUdispatcherAB(mV)
 	// are three consecutive 8-byte fields in microProgManager.
 	static_assert(offsetof(microProgManager, x86start) == offsetof(microProgManager, x86ptr) + 8,
 		"inline bounds check expects x86ptr/x86start/x86end adjacent");
-	static_assert(offsetof(microProgManager, x86end)   == offsetof(microProgManager, x86ptr) + 16,
-		"inline bounds check expects x86ptr/x86start/x86end adjacent");
+	static_assert(offsetof(microProgManager, x86exitAt) == offsetof(microProgManager, x86ptr) + 24,
+		"inline bounds check expects x86ptr/x86start/x86end/x86exitAt adjacent");
 	armAsm->Ldr(a64::x8, reinterpret_cast<u64>(&mVU.prog.x86ptr)); // literal-pool load
 	armAsm->Ldr(a64::x9,  a64::MemOperand(a64::x8));            // x86ptr
 	armAsm->Ldr(a64::x10, a64::MemOperand(a64::x8, 8));         // x86start
 	armAsm->Cmp(a64::x9, a64::x10);
 	armAsm->B(&cleanUpResetTail, a64::lt);
-	armAsm->Ldr(a64::x10, a64::MemOperand(a64::x8, 16));        // x86end
+	// x86end, or null when the programs' memory or the placement slots are
+	// at their bound (microProgManager::x86exitAt).
+	armAsm->Ldr(a64::x10, a64::MemOperand(a64::x8, 24));        // x86exitAt
 	armAsm->Cmp(a64::x9, a64::x10);
 	armAsm->B(&cleanUpResetTail, a64::ge);
 
@@ -1189,9 +1216,18 @@ void mVUreset(microVU& mVU, bool resetReserve, bool vu1Idle)
 	if (THREAD_VU1 && !vu1Idle)
 	{
 		DevCon.Warning("mVU Reset");
+		// MTVU switched on during gameplay: finish the running VU1 program here.
+		// Only a microVU1 with a dispatcher can be running one. At VM init the
+		// busy bit can be left over from the previous VM (vuMemReset clears it
+		// later, in SysMemory::Reset), and after a CPU thread session ended
+		// microVU1's code memory is zeroes until VU1's own reset, which comes
+		// after VU0's: calling into it was the SIGILL at the region's start.
 		if (VU0.VI[REG_VPU_STAT].UL & 0x100)
 		{
-			CpuVU1->Execute(vu1RunCycles);
+			if (CpuVU1 != &CpuMicroVU1 || microVU1.startFunct)
+				CpuVU1->Execute(vu1RunCycles);
+			else
+				DevCon.Warning("mVU Reset: VU1 marked busy with no microVU1 dispatcher, not run");
 		}
 		VU0.VI[REG_VPU_STAT].UL &= ~0x100;
 	}
@@ -1225,6 +1261,12 @@ void mVUreset(microVU& mVU, bool resetReserve, bool vu1Idle)
 	// tail) AFTER the exiting block armed it — this null must win (VE-07).
 	mVU.resumeEntry = nullptr;
 	mVU.resumeBlock = nullptr;
+	// Every placement goes with the programs freed below, and the chunk
+	// store's entries with the code cache.
+	mVU.placeSlotsUsed = 0;
+	if (mVU.index)
+		mVUchunkStoreDumpStats(mVU, "reset");
+	mVUchunkStoreClear(mVU);
 	if (!mVU.index)
 		mVU0ParkedSpin = 0;
 	mVU.branchCondCarryGpr = -1;
@@ -1242,6 +1284,7 @@ void mVUreset(microVU& mVU, bool resetReserve, bool vu1Idle)
 	// Note: armAsm is null between blocks, so use armGetAsmPtr() directly
 	mVU.prog.x86start = armGetAsmPtr();
 	mVU.prog.x86ptr   = mVU.prog.x86start;
+	mVU.prog.x86exitAt = mVU.prog.x86end;
 
 	// Build the persistent MacroAssembler over the post-dispatcher region
 	// of the code cache. From here on, mVUopenCodeCache binds armAsm to
@@ -1260,6 +1303,7 @@ void mVUreset(microVU& mVU, bool resetReserve, bool vu1Idle)
 		// space — only the byte stores land in the alias. Identity elsewhere.
 		mVU.jitAsm = std::make_unique<a64::MacroAssembler>(
 			static_cast<vixl::byte*>(armGetWritableCodePtr(mVU.prog.x86start)), blockCacheCapacity);
+		mVU.jitAsm->SetCPUFeatures(armBaselineCPUFeatures());
 		mVU.jitAsm->GetScratchVRegisterList()->Remove(31);
 		mVU.jitAsm->GetScratchRegisterList()->Remove(RSCRATCHADDR.GetCode());
 	}
@@ -1268,7 +1312,7 @@ void mVUreset(microVU& mVU, bool resetReserve, bool vu1Idle)
 	// them: the next load of each comes from RAM, and the cache's writer
 	// puts them on disk for later sessions. SaveAllPrograms stores only
 	// programs that grew since they were stored, so calling it on every
-	// reset is cheap. The vu-aot tier queues its programs' plans first.
+	// reset is cheap.
 	// Then, if the title or the sentinel changed, the cache moves to that
 	// pack: these programs belong to the old one.
 	//
@@ -1278,8 +1322,9 @@ void mVUreset(microVU& mVU, bool resetReserve, bool vu1Idle)
 	// files finds nothing using them.
 	if (EmuConfig.Cpu.Recompiler.UseVUProgramCache())
 	{
-		mVUvuAotSaveAll(mVU);
-		mVUProgCache::SaveAllPrograms(mVU);
+		// (VU1 has no program images: the chunk store wrote its bodies as it gained them)
+		if (!mVU.index)
+			mVUProgCache::SaveAllPrograms(mVU);
 		mVUProgCache::Rekey(mVU);
 	}
 	else
@@ -1298,6 +1343,7 @@ void mVUreset(microVU& mVU, bool resetReserve, bool vu1Idle)
 	for (microProgram*& prog : mVU.mvuOrphanedProgs)
 		mVUdeleteProg(mVU, prog);
 	mVU.mvuOrphanedProgs.clear();
+	mVUfreeJumpTables(mVU);
 
 	for (u32 i = 0; i < (mVU.progSize / 2); i++)
 	{
@@ -1326,12 +1372,14 @@ void mVUclose(microVU& mVU)
 
 	// Final checkpoint of live programs to the cache before we let
 	// the contentMap go. Mirrors the mVUreset path; harmless if nothing
-	// new has been added since the last reset. The vu-aot tier's plans go to the
-	// cache's writer first; Close writes them before it returns.
-	mVUvuAotSaveAll(mVU);
-	mVUProgCache::SaveAllPrograms(mVU);
+	// new has been added since the last reset.
+	if (!mVU.index)
+		mVUProgCache::SaveAllPrograms(mVU);
 	mVUProgCache::Close(mVU);
 	mVUvuAotOnClose(mVU);
+	if (mVU.index)
+		mVUchunkStoreDumpStats(mVU, "close");
+	mVUchunkStoreClear(mVU);
 
 	// Same ownership rule as mVUreset: free via contentMap (plus the
 	// drift-evicted orphans), then drop the per-PC deque shells.
@@ -1344,6 +1392,7 @@ void mVUclose(microVU& mVU)
 	for (microProgram*& prog : mVU.mvuOrphanedProgs)
 		mVUdeleteProg(mVU, prog);
 	mVU.mvuOrphanedProgs.clear();
+	mVUfreeJumpTables(mVU);
 
 	for (u32 i = 0; i < (mVU.progSize / 2); i++)
 	{
@@ -1473,11 +1522,14 @@ __ri void mVUdeleteProg(microVU& mVU, microProgram*& prog)
 {
 	for (u32 i = 0; i < (mVU.progSize / 2); i++)
 	{
+		if (prog->block[i])
+			mVU.progBytes -= prog->block[i]->getBlockCount() * mVUblockBytes;
 		safe_delete(prog->block[i]);
 	}
+	mVU.progBytes -= sizeof(microProgram);
 	safe_delete(prog->ranges);
+	safe_delete(prog->keptBits);
 	mVUPersist::OnProgramDeleted(*prog);
-	mVUvuAotOnProgramDeleted(*prog);
 	safe_aligned_free(prog);
 }
 
@@ -1489,6 +1541,7 @@ __ri microProgram* mVUcreateProg(microVU& mVU, int startPC, const XXH128_hash_t&
 
 	microProgram* prog = (microProgram*)_aligned_malloc(sizeof(microProgram), 64);
 	memset(prog, 0, sizeof(microProgram));
+	mVU.progBytes += sizeof(microProgram);
 	prog->idx = mVU.prog.total++;
 	prog->ranges = new std::deque<microRange>();
 	prog->startPC = startPC;
@@ -1606,6 +1659,36 @@ u64 mVUrangesHash(microVU& mVU, microProgram& prog)
 	return hash.v64;
 }
 
+// A range whose bytes differ from the compare image can still match when the
+// difference is only in the run-time bits of its kept-bit words. Compares the
+// range again in pieces, each kept-bit word through its mask, and on a match
+// takes the live bytes into the image, so the next compare of the range is one
+// memcmp again.
+static bool mVUcmpKeptRange(microVU& mVU, microProgram& prog, const microRange& range)
+{
+	const u8* const live = mVU.regs().Micro;
+	u8* const image = reinterpret_cast<u8*>(prog.data);
+	const u32 start = static_cast<u32>(range.start);
+	const u32 end = static_cast<u32>(range.end);
+	const std::vector<microKeptBits>& words = *prog.keptBits;
+	u32 pos = start;
+	for (auto it = std::lower_bound(words.begin(), words.end(), start,
+			 [](const microKeptBits& w, u32 a) { return w.addr < a; });
+		 it != words.end() && it->addr + 4 <= end; ++it)
+	{
+		u32 a, b;
+		std::memcpy(&a, live + it->addr, sizeof(a));
+		std::memcpy(&b, image + it->addr, sizeof(b));
+		if (memcmp(image + pos, live + pos, it->addr - pos) || ((a ^ b) & it->kept))
+			return false;
+		pos = it->addr + 4;
+	}
+	if (memcmp(image + pos, live + pos, end - pos))
+		return false;
+	std::memcpy(image + start, live + start, end - start);
+	return true;
+}
+
 __fi bool mVUcmpProg(microVU& mVU, microProgram& prog)
 {
 	if (doWholeProgCompare)
@@ -1623,7 +1706,8 @@ __fi bool mVUcmpProg(microVU& mVU, microProgram& prog)
 #endif
 			auto cmpOffset = [&](void* x) { return (u8*)x + range.start; };
 
-			if (memcmp(cmpOffset(prog.data), cmpOffset(mVU.regs().Micro), (range.end - range.start)))
+			if (memcmp(cmpOffset(prog.data), cmpOffset(mVU.regs().Micro), (range.end - range.start)) &&
+				(!prog.keptBits || !mVUcmpKeptRange(mVU, prog, range)))
 				return false;
 		}
 	}
@@ -1709,12 +1793,12 @@ _mVUt __fi void* mVUsearchProg(u32 startPC, uptr pState)
 		}
 
 		// Full in-process miss (per-PC deque + contentMap) — this PC needs a
-		// program. Try hydrating the block graph from the on-disk cache
-		// before compiling from scratch.
-		mVUProgCache::ObserveDispatchHash(mVU, liveHash, startPC);
+		// program. VU0 tries hydrating the block graph from the on-disk cache
+		// before compiling from scratch. A VU1 program has no image: the
+		// chunk store brings its code back routine by routine as it compiles.
 		if constexpr (vuIndex == 1)
 			mVUvuAotOnNewProgram(mVU);
-		if (microProgram* hydrated = mVUProgCache::TryLoadProgram(mVU, liveHash))
+		if (microProgram* hydrated = (vuIndex == 0) ? mVUProgCache::TryLoadProgram(mVU, liveHash) : nullptr)
 		{
 			// Same install sequence as the contentMap-hit path above —
 			// HydrateProgram registered the program in the contentMap, so
@@ -1723,10 +1807,6 @@ _mVUt __fi void* mVUsearchProg(u32 startPC, uptr pState)
 			mVU.prog.cleared = 0;
 			mVU.prog.isSame  = 1;
 			mVU.prog.cur     = hydrated;
-			// The vu-aot tier reads the program's saved plan, if it has one, before anything can
-			// reach the program: no quick slot or jump cache names it yet.
-			if constexpr (vuIndex == 1)
-				mVUvuAotOnProgramReady(mVU, *hydrated);
 			mVUquickInstall(mVU, slot, hydrated);
 			quick.block      = hydrated->block[startPC / 8];
 			if (quick.block == nullptr)
@@ -1743,8 +1823,6 @@ _mVUt __fi void* mVUsearchProg(u32 startPC, uptr pState)
 		mVU.prog.cleared = 0;
 		mVU.prog.isSame  = 1;
 		mVU.prog.cur     = mVUcreateProg(mVU, mVU.regs().start_pc/8, liveHash);
-		if constexpr (vuIndex == 1)
-			mVUvuAotOnProgramReady(mVU, *mVU.prog.cur);
 		void* entryPoint = mVUblockFetch(mVU,  startPC, pState);
 		quick.block      = mVU.prog.cur->block[startPC/8];
 		mVUquickInstall(mVU, slot, mVU.prog.cur);
@@ -1833,9 +1911,18 @@ _mVUt void* mVUexecute(u32 startPC, u32 cycles)
 	if (!result)
 	{
 		mVUopenCodeCache(mVU);
-		result = mVUsearchProg<vuIndex>(maskedPC, pState);
 		if constexpr (vuIndex == 1)
-			result = mVUvuAotAfterSearch(mVU, maskedPC, pState, result);
+		{
+			// The entry state this dispatch searched with. A compile in the
+			// search copies the entry state of every block it compiles into
+			// lpState, so lpState no longer holds it afterwards.
+			alignas(16) microRegInfo key;
+			std::memcpy(&key, &mVU.prog.lpState, sizeof(key));
+			result = mVUsearchProg<vuIndex>(maskedPC, pState);
+			result = mVUvuAotAfterSearch(mVU, maskedPC, (uptr)&key, result);
+		}
+		else
+			result = mVUsearchProg<vuIndex>(maskedPC, pState);
 		mVUcloseCodeCache(mVU);
 	}
 
@@ -1875,6 +1962,19 @@ _mVUt void mVUcleanUp()
 		Console.WriteLn(vuIndex ? Color_Orange : Color_Magenta, "microVU%d: Program cache limit reached.", mVU.index);
 		mVUreset(mVU, false);
 	}
+	else if (mVU.placeSlotsUsed >= mVUplaceSlotResetAt)
+	{
+		Console.WriteLn(Color_Orange, "microVU%d: Placement slot limit reached.", mVU.index);
+		mVUreset(mVU, false);
+	}
+	else if (mVU.progBytes >= mVUprogBytesResetAt)
+	{
+		Console.WriteLn(vuIndex ? Color_Orange : Color_Magenta, "microVU%d: Program memory limit reached (%d programs).",
+			mVU.index, mVU.prog.total);
+		mVUreset(mVU, false);
+	}
+	else
+		mVU.prog.x86exitAt = mVU.prog.x86end;
 
 	if (!vuIndex || !THREAD_VU1)
 	{
@@ -2176,7 +2276,7 @@ namespace mvu_test_hooks
 	}
 	u64 GetSpinBounceCount(int vu_index) { return g_spinBounces[vu_index & 1]; }
 
-	// The run-ahead sync stub's copy of the bounce (mVU0ParkedSpin). Off, the
+	// The COP2 sync stub's copy of the bounce (mVU0ParkedSpin). Off, the
 	// stub always calls into C++.
 	void SetParkedSyncEnabled(bool enabled)
 	{
@@ -2210,9 +2310,19 @@ namespace mvu_test_hooks
 		b.pState.xgkickcycles = key;
 		return b;
 	}
+	// (the blocks are added through microVU0, which counts them in progBytes)
+	static void BlockListUncount(microBlockManager* m) { microVU0.progBytes -= m->getBlockCount() * mVUblockBytes; }
 	void* BlockListCreate() { return new microBlockManager(); }
-	void BlockListDestroy(void* bm) { delete static_cast<microBlockManager*>(bm); }
-	void BlockListReset(void* bm) { static_cast<microBlockManager*>(bm)->reset(); }
+	void BlockListDestroy(void* bm)
+	{
+		BlockListUncount(static_cast<microBlockManager*>(bm));
+		delete static_cast<microBlockManager*>(bm);
+	}
+	void BlockListReset(void* bm)
+	{
+		BlockListUncount(static_cast<microBlockManager*>(bm));
+		static_cast<microBlockManager*>(bm)->reset();
+	}
 	const void* BlockListAdd(void* bm, u32 key)
 	{
 		microBlock b = BlockListProbeBlock(key);
@@ -2301,7 +2411,7 @@ static bool mVUspinBounce(microVU& mVU, u32 cycles)
 	return true;
 }
 
-// Publishes the parked spin for the EE's run-ahead sync stub, which then
+// Publishes the parked spin for the EE's COP2 sync stub, which then
 // answers the next syncs itself while the loop holds: the same test of the
 // two VI registers mVUspinBounce makes, and the same VU0.cycle advance.
 //
@@ -2397,6 +2507,18 @@ namespace mvu_test_hooks
 	// resume), counted in every test build.
 	static std::atomic<u64> g_vu1Stops{0};
 	u64 GetVu1Stops() { return g_vu1Stops.load(std::memory_order_relaxed); }
+
+	ProgramMemory GetProgramMemory(u32 vu)
+	{
+		const microVU& mVU = vu ? microVU1 : microVU0;
+		ProgramMemory m;
+		m.bytes = mVU.progBytes;
+		m.programs = mVU.mvuContentMap.size() + mVU.mvuOrphanedProgs.size();
+		m.resetAt = mVUprogBytesResetAt;
+		m.programBytes = sizeof(microProgram);
+		m.blockBytes = mVUblockBytes;
+		return m;
+	}
 } // namespace mvu_test_hooks
 #endif
 
@@ -2758,6 +2880,12 @@ MVU_MACRO_EMIT_ADAPTER(RXOR,  false)
 #include "microVU_Persist-arm64.inl"
 
 //------------------------------------------------------------------
+// The VU1 chunk store's records in the pack: needs the fixup forms and the
+// patcher above.
+//------------------------------------------------------------------
+#include "microVU_ChunkPack-arm64.inl"
+
+//------------------------------------------------------------------
 // vu-aot live tier — tier-up policy and the glue between microVU's
 // program/block manager and vu-aot's regions. Same single-TU inclusion
 // pattern (it needs microVU's program and block types, mVUblockFetch and the
@@ -2778,3 +2906,128 @@ bool SaveStateBase::vuJITFreeze()
 	Freeze(microVU1.prog.lpState);
 	return IsOkay();
 }
+
+//------------------------------------------------------------------
+// Crash post-mortem (RecCrashReport-arm64.h)
+//------------------------------------------------------------------
+// RecCrashReport-arm64.cpp, the post-mortem, is the only caller of this, and it
+// is Linux only -- as is VuBlockScan, the model these readers fill in. So this
+// is Linux only too; the declarations stay for every platform.
+#if defined(__linux__)
+
+uptr RecCrashReport::VuBlocksStart(int vu)
+{
+	return reinterpret_cast<uptr>((vu ? microVU1 : microVU0).prog.x86start);
+}
+
+// The block running a host pc, from the extent each compile records
+// (microBlock::extent): the innermost block of the program being run whose
+// extent holds the pc; failing that, of any other program of this VU; failing
+// that, the nearest entry below the pc in the program being run. The window
+// comes from the program named. Reads microVU's program and block lists, on
+// the thread that builds them, which was running microVU code and not
+// changing them.
+namespace
+{
+	template <typename F>
+	void ForEachVuBlock(const microProgram& prog, F&& f)
+	{
+		for (u32 i = 0; i < mProgSize / 2; i++)
+		{
+			microBlockManager* const manager = prog.block[i];
+			if (!manager)
+				continue;
+			manager->forEachBlock([&](const microBlock& block) {
+				RecCrashReport::VuBlock b;
+				b.host_start = reinterpret_cast<uptr>(block.x86ptrStart);
+				b.host_size = mVUBlockExtent::HostBytes(block.extent);
+				b.guest_pc = static_cast<u16>(i * 8);
+				b.guest_pairs = static_cast<u16>(mVUBlockExtent::GuestPairs(block.extent));
+				if (b.host_start)
+					f(b);
+			});
+		}
+	}
+
+	// The block's words from the program's copy of micro memory. The copy holds
+	// the program's ranges, [start, end) in bytes; an end of -1 is a range still
+	// open, not copied yet.
+	void CopyProgramCode(const microProgram& prog, RecCrashReport::VuHit* hit)
+	{
+		hit->program_code_mask = 0;
+		if (!prog.ranges)
+			return;
+		for (u32 i = 0; i < RecCrashReport::kMaxCodeWords; i++)
+		{
+			const u32 addr = hit->block.guest_pc + i * 4u;
+			if (addr / 4 >= mProgSize)
+				break;
+			for (const microRange& r : *prog.ranges)
+			{
+				if (r.end >= 0 && static_cast<s64>(addr) >= r.start && static_cast<s64>(addr) + 4 <= r.end)
+				{
+					hit->program_code[i] = prog.data[addr / 4];
+					hit->program_code_mask |= 1u << i;
+					break;
+				}
+			}
+		}
+	}
+
+	void ScanVuProgram(const microProgram& prog, uptr host_pc, RecCrashReport::VuHit* hit)
+	{
+		RecCrashReport::VuBlockScan scan(host_pc);
+		ForEachVuBlock(prog, [&](const RecCrashReport::VuBlock& b) { scan.Add(b); });
+		hit->program = prog.idx;
+		hit->program_start = prog.startPC;
+		hit->found = scan.Best(&hit->block);
+		hit->contains = scan.Contains();
+		scan.FillWindow(hit);
+		if (hit->found)
+			CopyProgramCode(prog, hit);
+	}
+
+	bool VuProgramContains(const microProgram& prog, uptr host_pc)
+	{
+		bool contains = false;
+		ForEachVuBlock(prog, [&](const RecCrashReport::VuBlock& b) {
+			if (b.host_size && host_pc - b.host_start < b.host_size)
+				contains = true;
+		});
+		return contains;
+	}
+} // namespace
+
+void RecCrashReport::FindVuBlock(int vu, uptr host_pc, VuHit* hit)
+{
+	microVU& mVU = vu ? microVU1 : microVU0;
+	const microProgram* const cur = mVU.prog.cur;
+	if (cur)
+	{
+		hit->current_program = cur->idx;
+		ScanVuProgram(*cur, host_pc, hit);
+		if (hit->contains)
+			return;
+	}
+
+	// Code of another program: a link into a program that is not the current
+	// one, or a current program that was not updated.
+	for (u32 i = 0; i < mProgSize / 2; i++)
+	{
+		const microProgramList* const list = mVU.prog.prog[i];
+		if (!list)
+			continue;
+		for (const microProgram* prog : *list)
+		{
+			if (prog && prog != cur && VuProgramContains(*prog, host_pc))
+			{
+				*hit = VuHit{};
+				hit->current_program = cur ? cur->idx : -1;
+				ScanVuProgram(*prog, host_pc, hit);
+				return;
+			}
+		}
+	}
+}
+
+#endif // defined(__linux__)

@@ -7,6 +7,8 @@
 #endif
 #include "GS/Renderers/Common/GSHeadlessPresent.h"
 #include "GS/Renderers/Common/GSPassScheduler.h"
+#include "GS/Renderers/Common/GSRowEmitter.h"
+#include "GS/Renderers/Common/GSMeasurementOverrides.h"
 #include "GS/GSGL.h"
 #include "GS/GS.h"
 #include "GS/GSUtil.h"
@@ -324,6 +326,7 @@ std::unique_ptr<GSDevice> g_gs_device;
 
 GSDevice::GSDevice()
 	: m_pass_scheduler(std::make_unique<GSPassScheduler>())
+	, m_rows(std::make_unique<GSRowEmitter>())
 {
 #ifdef PCSX2_DEVBUILD
 	s_texture_counts.fill(0);
@@ -534,17 +537,16 @@ static const std::map<std::string, const unsigned char*> s_baked_shaders = {
 
 std::optional<std::string> GSDevice::ReadShaderSource(const char* filename)
 {
+#ifdef ARMSX2_EMBEDDED_RESOURCES
+	// The built-in copy wins: it always matches the code that compiles it. A copy
+	// in the resources directory can be stale or empty, and the libretro core may
+	// have no resources directory at all.
+	if (std::optional<std::string> embedded = EmbeddedResources::Read(filename))
+		return embedded;
+#endif
+
 	std::optional<std::string> source =
 		FileSystem::ReadFileToString(Path::Combine(EmuFolders::Resources, filename).c_str());
-
-#ifdef ARMSX2_EMBEDDED_RESOURCES
-	// The resources directory wins, so a user can still edit a shader in place;
-	// the built-in copy is what makes a build that has no resources directory
-	// at all - the libretro core, typically - come up instead of failing to
-	// create the device and leaving the frontend with a black screen.
-	if (!source.has_value())
-		source = EmbeddedResources::Read(filename);
-#endif
 
 #ifdef BAKE_SHADERS_IN_CPP
 	// Checked after the resources directory, unlike upstream: the rig links the
@@ -578,6 +580,8 @@ void GSDevice::Destroy()
 	// Drop rather than emit: nothing is going to present these, and the targets they name
 	// are about to be destroyed.
 	m_pass_scheduler->Clear();
+	RowsDrop();
+	m_rows->Clear();
 	m_deferred_draw_count = 0;
 
 	// Nothing references these any more, and PurgePool() below deletes whatever the pool
@@ -831,7 +835,9 @@ GSTexture* GSDevice::FetchSurface(GSTexture::Usage usage, int width, int height,
 			if (held->GetUsage() == usage && held->GetFormat() == format && held->GetSize() == size &&
 				held->GetMipmapLevels() == levels)
 			{
-				FlushDeferredDraws();
+				// Not FlushDeferredDraws: a backend that recorded its rows of its own accord leaves the count at zero
+				// with textures still parked here.
+				FlushDeferredDrawsImpl();
 				break;
 			}
 		}
@@ -899,6 +905,9 @@ GSTexture* GSDevice::FetchSurface(GSTexture::Usage usage, int width, int height,
 		}
 	}
 
+	static u64 s_next_lease = 0;
+	t->SetLease(++s_next_lease);
+
 	if (t->IsRenderTarget())
 	{
 		if (clear)
@@ -908,6 +917,8 @@ GSTexture* GSDevice::FetchSurface(GSTexture::Usage usage, int width, int height,
 	}
 	else if (t->IsDepthStencil())
 	{
+		// A reused depth buffer's request for stencil was its last owner's.
+		t->ForgetStencilRequest();
 		if (clear)
 			ClearDepth(t, 0.0f);
 		else
@@ -1088,17 +1099,23 @@ GSTexture* GSDevice::CreateShaderWriteTarget(const GSVector2i& size, GSTexture::
 
 GSTexture::Usage GSDevice::GetDepthStencilUsage() const
 {
-	return m_features.depth_feedback ? GSTexture::FeedbackDepth : GSTexture::DepthStencil;
+	GSTexture::Usage usage = m_features.depth_feedback ? GSTexture::FeedbackDepth : GSTexture::DepthStencil;
+	if (m_features.stencil_on_request && m_frame < m_depth_stencil_until)
+		usage |= GSTexture::Usage::Stencil;
+	return usage;
 }
 
-GSTexture* GSDevice::CreateDepthStencil(int w, int h, bool clear, bool prefer_reuse)
+GSTexture* GSDevice::CreateDepthStencil(int w, int h, bool clear, bool prefer_reuse, bool stencil)
 {
-	return FetchSurface(GetDepthStencilUsage(), w, h, 1, GSTexture::Format::DepthStencil, clear, prefer_reuse);
+	GSTexture::Usage usage = GetDepthStencilUsage();
+	if (stencil && m_features.stencil_on_request)
+		usage |= GSTexture::Usage::Stencil;
+	return FetchSurface(usage, w, h, 1, GSTexture::Format::DepthStencil, clear, prefer_reuse);
 }
 
-GSTexture* GSDevice::CreateDepthStencil(const GSVector2i& size, bool clear, bool prefer_reuse)
+GSTexture* GSDevice::CreateDepthStencil(const GSVector2i& size, bool clear, bool prefer_reuse, bool stencil)
 {
-	return FetchSurface(GetDepthStencilUsage(), size.x, size.y, 1, GSTexture::Format::DepthStencil, clear, prefer_reuse);
+	return CreateDepthStencil(size.x, size.y, clear, prefer_reuse, stencil);
 }
 
 GSTexture* GSDevice::CreateTexture(int w, int h, int mipmap_levels, GSTexture::Format format, bool prefer_reuse)
@@ -1272,6 +1289,8 @@ void GSDevice::StretchRectAutoMask(GSTexture* sTex, GSTexture* dTex, bool red, b
 
 void GSDevice::RenderHW(GSHWDrawConfig& config)
 {
+	if (m_rows_defer)
+		RowsOtherDraw();
 	// m_flushing: we are already inside Emit(), so this is a draw the backend is issuing
 	// on its own behalf. IsDSInRTActive: the caller is mid depth-as-colour sequence and
 	// will tear the temporary target down as soon as we return.
@@ -1301,7 +1320,81 @@ void GSDevice::RenderHW(GSHWDrawConfig& config)
 
 bool GSDevice::DeferredDrawsReference(const GSTexture* tex) const
 {
-	return m_pass_scheduler->References(tex);
+	return m_pass_scheduler->References(tex) || m_rows->References(tex);
+}
+
+void GSDevice::DrawRow(GSHWDrawConfig& config, GSRowDeviceCache& cache)
+{
+	m_rows_serial++;
+	// m_flushing: a row drawn while pending rows are recorded. The scheduler holds draws only with coalescing on, and
+	// the two would have to be ordered against each other: rows wait only with it off.
+	// Colour clipping is a state machine across draws that lives in the caller's configuration: the backend writes its
+	// mode and update area back into it, and the next draws read them. Such a draw is drawn now.
+	if (!m_rows_defer || GSConfig.CoalesceRenderPasses || m_flushing || IsDSInRTActive() || m_colclip_rt ||
+		config.colclip_mode != GSHWDrawConfig::ColClipMode::NoModify || config.ps.colclip_hw ||
+		config.colclip_native_scale > 1.0f)
+	{
+		FlushDeferredDraws();
+		DoDrawRow(config, cache);
+		return;
+	}
+
+	GSRowEmitter& rows = *m_rows;
+
+	// The twin of the base drawn just before it waits for later bases, if the backend can hold it.
+	if (rows.IsTwin(config))
+	{
+		if (rows.Held() < GSRowEmitter::MAX_HELD && RowsHoldTwin(config, cache))
+		{
+			rows.NoteHeld(config);
+			UpdateDeferredCount();
+			return;
+		}
+		FlushDeferredDraws();
+		DoDrawRow(config, cache);
+		UpdateDeferredCount();
+		return;
+	}
+
+	// While twins are held, only a base on their targets that reads neither, and that the backend draws in the open
+	// pass, goes ahead of them. Anything else records what is pending first: the open group, then the twins.
+	const bool base = GSRowEmitter::CanBeTwinBase(config);
+	if (rows.Held() != 0)
+	{
+		if (base && rows.MayGoAhead(config) && RowsMayGoAhead(config))
+			rows.NoteAhead();
+		else
+			FlushDeferredDraws();
+	}
+
+	if (RowsJoin(config, cache))
+	{
+		rows.Mark(config.tex);
+		rows.Mark(config.pal);
+		rows.SetGroupTargets(config.rt, config.ds);
+	}
+	else
+	{
+		RowsRecordOpen();
+		DoDrawRow(config, cache);
+	}
+
+	if (base)
+		rows.RememberBase(config);
+	else
+		rows.ForgetBase();
+	UpdateDeferredCount();
+}
+
+void GSDevice::FlushDeferredRows()
+{
+	if (!m_flushing && (m_rows->Pending() != 0 || RowsOpen()))
+		FlushDeferredDrawsImpl();
+}
+
+void GSDevice::UpdateDeferredCount()
+{
+	m_deferred_draw_count = m_pass_scheduler->GetCount() + m_rows->Pending() + (RowsOpen() ? 1u : 0u);
 }
 
 void GSDevice::FlushDeferredDrawsImpl()
@@ -1310,6 +1403,8 @@ void GSDevice::FlushDeferredDrawsImpl()
 
 	m_flushing = true;
 	m_pass_scheduler->Emit(this);
+	RowsEmit();
+	m_rows->Clear();
 	m_flushing = false;
 
 	m_deferred_draw_count = 0;
@@ -1359,6 +1454,8 @@ void GSDevice::ClearCurrent()
 	delete m_blend;
 	delete m_mad;
 	delete m_target_tmp;
+	delete m_shader_chain_in;
+	delete m_shader_chain_out;
 	delete m_cas;
 	delete m_mfx_output;
 	delete m_fsr1_easu;
@@ -1370,6 +1467,8 @@ void GSDevice::ClearCurrent()
 	m_blend = nullptr;
 	m_mad = nullptr;
 	m_target_tmp = nullptr;
+	m_shader_chain_in = nullptr;
+	m_shader_chain_out = nullptr;
 	m_cas = nullptr;
 	m_mfx_output = nullptr;
 	m_fsr1_easu = nullptr;
@@ -1487,6 +1586,10 @@ bool GSDevice::ApplyShaderChain(const GSVector2i& output_size)
 	{
 		ReleaseShaderChain();
 		m_shader_chain_loaded = false;
+		delete m_shader_chain_in;
+		delete m_shader_chain_out;
+		m_shader_chain_in = nullptr;
+		m_shader_chain_out = nullptr;
 	}
 	if (!wanted || !m_current)
 		return false;
@@ -1502,10 +1605,30 @@ bool GSDevice::ApplyShaderChain(const GSVector2i& output_size)
 	if (!ResizeRenderTarget(&dTex, output_size.x, output_size.y, false, false))
 		return false;
 
+	// Shader Resolution: below 100%, the chain runs that much smaller at both ends. The game's
+	// frame is shrunk into it going in, it draws into an image that much smaller than the screen,
+	// and that image is stretched to the screen. Presets run passes at a multiple of their source,
+	// so the saving compounds: at 67% the chain draws about 0.44 of the pixels.
+	GSTexture* chain_in = m_current;
+	GSTexture* chain_out = dTex;
+	const int scale = std::clamp(GSConfig.ShaderChainScale, 25, 100);
+	if (scale < 100)
+	{
+		const auto shrink = [scale](int size) { return std::max(1, size * scale / 100); };
+		if (!ResizeRenderTarget(&m_shader_chain_in, shrink(m_current->GetWidth()), shrink(m_current->GetHeight()), false, false) ||
+			!ResizeRenderTarget(&m_shader_chain_out, shrink(output_size.x), shrink(output_size.y), false, false))
+			return false;
+		StretchRect(m_current, m_shader_chain_in, ShaderConvert::COPY, Biln);
+		chain_in = m_shader_chain_in;
+		chain_out = m_shader_chain_out;
+	}
+
 	// Only swap on success — a failed chain (bad preset, unsupported backend) must leave
 	// m_current pointing at the unshaded frame rather than at a target nothing rendered to.
-	if (!DoApplyShaderChain(m_current, dTex))
+	if (!DoApplyShaderChain(chain_in, chain_out))
 		return false;
+	if (chain_out != dTex)
+		StretchRect(chain_out, dTex, ShaderConvert::COPY, Biln);
 
 	m_shader_chain_loaded = true;
 	m_current = dTex;
