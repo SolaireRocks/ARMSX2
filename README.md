@@ -1,9 +1,33 @@
-# ARMSX2 — Native ARM64 JIT Fork of PCSX2
-[![All Platforms](https://img.shields.io/github/actions/workflow/status/ARMSX2/ARMSX2/build-all.yml?branch=master&label=All%20Platforms)](https://github.com/ARMSX2/ARMSX2/actions/workflows/build-all.yml)
+# ARMSX2 Nova — Custom Fork of ARMSX2
+[![Android Custom APK](https://github.com/SolaireRocks/ARMSX2/actions/workflows/android_custom.yml/badge.svg?branch=custom)](https://github.com/SolaireRocks/ARMSX2/actions/workflows/android_custom.yml)
+
+**ARMSX2 Nova** is a custom fork of [ARMSX2](https://github.com/ARMSX2/ARMSX2) (a free and open-source PlayStation 2 emulator based on [PCSX2](https://pcsx2.net) with native ARM64 JIT recompilers). This fork focuses on Android quality-of-life improvements, emulated-time gameplay recording and instant replay clips, expanded speed-control options, rolling save states, and a streamlined, silent UI.
+
+## What's Changed in ARMSX2 Nova
+
+- **Emulated-Time Gameplay Recording & Instant Replay (`Save Clip`)**:
+  - Captures frames directly from the GS renderer (`GSRemotePlay`) and raw 48 kHz stereo SPU2 audio before output volume, mute, or time-stretching. Both video and audio are stamped on the emulated SPU2 audio clock, so recordings and clips always play back at 1x normal speed with full-volume game audio—even while fast-forwarding or muted.
+  - Includes a live recording toggle and a rolling instant-replay buffer (`Save Clip` touch button or controller hotkey) with configurable clip length (5–120s, default 30s) and resolution (480p, 720p, 1080p default, 1440p, 4K, and Native, using HEVC above 1080p when supported) under **Settings → Overlay**, saving MP4s to `Movies/ARMSX2`.
+- **Speed-Limit-Off Volume & Custom Speed Controls**:
+  - Adds a dedicated **Speed Limit Off Volume** (`UnlimitedVolume`) under Audio settings so unthrottled mode has its own volume level, while fast-forward volume applies only when fast-forward is engaged.
+  - Adds a **50–200% Speed Limit** slider in the in-game Performance menu alongside the presets.
+  - Adds two extra opt-in fast-forward touch buttons (`FAST_FORWARD_2`, `FAST_FORWARD_3`), each with its own configurable speed, speed label, and active-state highlight.
+- **Rolling Save States**:
+  - Adds a **Rolling Saves** toggle and slot count (2–10) in the Save State picker. When enabled, the on-screen `SAVE` button writes to the oldest slot (empty slots first) and selects it so `LOAD` restores the newest state.
+- **Streamlined, Silent Android UI**:
+  - Removes the boot intro splash/animation so the app opens straight into the game library.
+  - Removes the pause menu sound effect and all library/menu background music on Android.
+  - Displays the underlying filename in the **Recently Played** section on the Home screen.
+- **Side-by-Side Custom Android Builds**:
+  - Includes a dedicated GitHub Actions workflow (`android_custom.yml`) that builds a dual-core (4k + 16k page) PGO APK as `com.armsx2.custom` (**ARMSX2 Custom**) with the in-app updater disabled, so it installs alongside official ARMSX2 builds and publishes to the `armsx2-custom-latest` pre-release as `ARMSX2-Custom.apk`.
+
+---
+
+## About Upstream ARMSX2
 
 ARMSX2 is a free and open-source PlayStation 2 (PS2) emulator based on PCSX2. Its purpose is to emulate the PS2's hardware, using a combination of MIPS CPU [Interpreters](<https://en.wikipedia.org/wiki/Interpreter_(computing)>), [Recompilers](https://en.wikipedia.org/wiki/Dynamic_recompilation) and a [Virtual Machine](https://en.wikipedia.org/wiki/Virtual_machine) which manages hardware states and PS2 system memory. This allows you to play PS2 games on your phone, PC, or gaming handheld, with many additional features and benefits.
 
-## Thank You
+### Thank You
 
 The ARMSX2 team is eternally indebted to the [PCSX2 project](https://pcsx2.net) it is based on. We are so fortunate to build on their 20 years of hardcore development.
 

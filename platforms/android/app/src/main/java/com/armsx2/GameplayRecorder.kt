@@ -47,8 +47,11 @@ private const val AUDIO_CHANNELS = 2
 private const val AUDIO_BITRATE = 128_000
 private const val VIDEO_BITRATE_720P = 8_000_000
 private const val VIDEO_BITRATE_1080P = 12_000_000
+private const val VIDEO_BITRATE_1440P = 18_000_000
+private const val VIDEO_BITRATE_4K = 28_000_000
 private const val VIDEO_BITRATE_480P = 4_000_000
-private const val MAX_RING_BYTES = 128L * 1024L * 1024L
+private const val MAX_RING_BYTES_STD = 128L * 1024L * 1024L
+private const val MAX_RING_BYTES_HD = 256L * 1024L * 1024L
 
 /**
  * Emulated-time gameplay video recorder and instant-replay (Save Clip) buffer.
@@ -64,6 +67,9 @@ object GameplayRecorder {
     const val DEFAULT_CLIP_SECONDS = 30
     const val MIN_CLIP_SECONDS = 5
     const val MAX_CLIP_SECONDS = 120
+    const val RES_NATIVE = 0
+    const val DEFAULT_MAX_HEIGHT = 1080
+    private val SUPPORTED_HEIGHTS = setOf(RES_NATIVE, 480, 720, 1080, 1440, 2160)
 
     val isRecording = mutableStateOf(false)
     val isBuffering = mutableStateOf(false)
@@ -122,13 +128,35 @@ object GameplayRecorder {
     }
 
     fun maxHeight(): Int =
-        MainActivityRuntime.prefs.getInt(PREF_MAX_HEIGHT, 720).let {
-            if (it == 480 || it == 720 || it == 1080) it else 720
+        MainActivityRuntime.prefs.getInt(PREF_MAX_HEIGHT, DEFAULT_MAX_HEIGHT).let {
+            if (it in SUPPORTED_HEIGHTS) it else DEFAULT_MAX_HEIGHT
         }
 
     fun setMaxHeight(height: Int) {
-        val clamped = if (height == 480 || height == 720 || height == 1080) height else 720
+        val clamped = if (height in SUPPORTED_HEIGHTS) height else DEFAULT_MAX_HEIGHT
         MainActivityRuntime.prefs.edit { putInt(PREF_MAX_HEIGHT, clamped) }
+    }
+
+    private fun maxRingBytes(): Long =
+        maxHeight().let { h -> if (h == RES_NATIVE || h > 1080) MAX_RING_BYTES_HD else MAX_RING_BYTES_STD }
+
+    private fun resolveCaptureSize(context: Context): Pair<Int, Int> {
+        return when (val maxH = maxHeight()) {
+            480 -> 854 to 480
+            720 -> 1280 to 720
+            1080 -> 1920 to 1080
+            1440 -> 2560 to 1440
+            2160 -> 3840 to 2160
+            else -> {
+                val surf = MainActivityRuntime.surface.value
+                val dm = context.resources.displayMetrics
+                val rawW = if (surf != null && surf.width > 0) surf.width else dm.widthPixels
+                val rawH = if (surf != null && surf.height > 0) surf.height else dm.heightPixels
+                val w = (rawW.coerceIn(16, 4096) and 3.inv()).coerceAtLeast(16)
+                val h = (rawH.coerceIn(16, 4096) and 1.inv()).coerceAtLeast(16)
+                w to h
+            }
+        }
     }
 
     /** True if the user has the Save Clip on-screen button enabled or a Save Clip hotkey bound. */
@@ -402,12 +430,7 @@ object GameplayRecorder {
     }
 
     private fun startSession(context: Context): Boolean {
-        val maxH = maxHeight()
-        val maxW = when (maxH) {
-            1080 -> 1920
-            480 -> 854
-            else -> 1280
-        }
+        val (maxW, maxH) = resolveCaptureSize(context)
         if (!NativeApp.recStart(maxW, maxH, true)) {
             return false
         }
@@ -494,22 +517,17 @@ object GameplayRecorder {
                 }
 
                 if (encoder == null) {
-                    // Align to even dimensions for H.264.
+                    // Align to even dimensions for H.264/HEVC.
                     encW = (srcW and 1.inv()).coerceAtLeast(16)
                     encH = (srcH and 1.inv()).coerceAtLeast(16)
                     val bitrate = when {
-                        encH >= 1000 -> VIDEO_BITRATE_1080P
+                        encH >= 2000 || encW >= 3600 -> VIDEO_BITRATE_4K
+                        encH >= 1300 || encW >= 2400 -> VIDEO_BITRATE_1440P
+                        encH >= 1000 || encW >= 1800 -> VIDEO_BITRATE_1080P
                         encH <= 500 -> VIDEO_BITRATE_480P
                         else -> VIDEO_BITRATE_720P
                     }
-                    val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, encW, encH).apply {
-                        setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                        setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
-                        setInteger(MediaFormat.KEY_FRAME_RATE, 60)
-                        setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                    }
-                    val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-                    codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    val codec = createVideoEncoder(encW, encH, bitrate)
                     val inputSurface = codec.createInputSurface()
                     codec.start()
 
@@ -600,6 +618,36 @@ object GameplayRecorder {
                 runCatching { egl.release() }
             }
         }
+    }
+
+    private fun createVideoEncoder(encW: Int, encH: Int, bitrate: Int): MediaCodec {
+        val preferHevc = encH > 1080 || encW > 1920
+        val candidates = if (preferHevc) {
+            listOf(MediaFormat.MIMETYPE_VIDEO_HEVC, MediaFormat.MIMETYPE_VIDEO_AVC)
+        } else {
+            listOf(MediaFormat.MIMETYPE_VIDEO_AVC)
+        }
+        var lastError: Throwable? = null
+        for (mime in candidates) {
+            var codec: MediaCodec? = null
+            try {
+                val fmt = MediaFormat.createVideoFormat(mime, encW, encH).apply {
+                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                    setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, 60)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                }
+                codec = MediaCodec.createEncoderByType(mime)
+                codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                Log.i(TAG, "Configured $mime encoder at ${encW}x${encH} @ ${bitrate / 1_000_000} Mbps")
+                return codec
+            } catch (t: Throwable) {
+                lastError = t
+                Log.w(TAG, "Failed to configure $mime encoder at ${encW}x${encH}", t)
+                runCatching { codec?.release() }
+            }
+        }
+        throw lastError ?: IllegalStateException("No video encoder available")
     }
 
     private fun runAudioLoop() {
@@ -761,13 +809,14 @@ object GameplayRecorder {
     private fun trimReplayRingLocked(latestPtsUs: Long) {
         val keepUs = (clipSeconds() + 2) * 1_000_000L
         val cutoff = latestPtsUs - keepUs
-        if (cutoff <= 0L && ringBytes <= MAX_RING_BYTES) return
+        val maxBytes = maxRingBytes()
+        if (cutoff <= 0L && ringBytes <= maxBytes) return
 
         // Always trim up to a video keyframe so the earliest remaining frame is an IDR.
         while (replayRing.size > 2) {
             val first = replayRing.first()
             val overTime = first.ptsUs < cutoff
-            val overMem = ringBytes > MAX_RING_BYTES
+            val overMem = ringBytes > maxBytes
             if (!overTime && !overMem) break
 
             // Don't drop a keyframe unless there is another keyframe after it that is still <= cutoff (or overMem).

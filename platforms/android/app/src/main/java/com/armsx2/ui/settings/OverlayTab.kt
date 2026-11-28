@@ -246,12 +246,12 @@ fun OverlayTab(state: MutableState<Settings>) {
         )
         SettingsDivider()
 
-        val recResOptions = listOf(480, 720, 1080)
+        val recResOptions = listOf(480, 720, 1080, 1440, 2160, com.armsx2.GameplayRecorder.RES_NATIVE)
         val recRes = remember { mutableStateOf(com.armsx2.GameplayRecorder.maxHeight()) }
         SegmentedRow(
             label = str("overlay.recording.resolution.label"),
-            options = listOf("480p", "720p", "1080p"),
-            selectedIndex = recResOptions.indexOf(recRes.value).coerceAtLeast(1),
+            options = listOf("480p", "720p", "1080p", "1440p", "4K", str("overlay.recording.resolution.native")),
+            selectedIndex = recResOptions.indexOf(recRes.value).let { if (it >= 0) it else 2 },
             description = str("overlay.recording.resolution.description"),
             onChange = {
                 val chosen = recResOptions[it]
