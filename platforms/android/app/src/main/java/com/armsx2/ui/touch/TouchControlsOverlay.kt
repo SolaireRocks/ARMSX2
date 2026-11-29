@@ -1528,7 +1528,7 @@ private fun StateActionWidget(cfg: TouchButtonCfg, edit: Boolean) {
                         // confirmation). LONG-PRESS = open the slot picker to choose a slot.
                         onTap = {
                             when (cfg.id) {
-                                // Rolling saves, when on (save state picker → Rolling saves).
+                                // Rolling saves, when on (Settings → App → Rolling saves; on by default).
                                 TouchButtonId.SAVE_STATE -> MainActivityRuntime.instance?.saveStateFromButton()
                                 TouchButtonId.LOAD_STATE -> MainActivityRuntime.instance?.loadState()
                                 TouchButtonId.RECORD -> MainActivityRuntime.instance?.applicationContext?.let {

@@ -1857,7 +1857,7 @@ open class MainActivityRuntime : ComponentActivity() {
             runCatching { prefs.getInt(KEY_AUTOSAVE_KEEP, AUTOSAVE_KEEP_DEFAULT) }
                 .getOrDefault(AUTOSAVE_KEEP_DEFAULT).coerceIn(1, AUTOSAVE_KEEP_MAX)
 
-        /** Rolling saves (save state picker): the on-screen SAVE button writes over the oldest of
+        /** Rolling saves (Settings → App, and the save state picker; on by default): the on-screen SAVE button writes over the oldest of
          *  the first [rollingSaveSlots] numbered slots, an empty one first, instead of always the
          *  selected slot, so a bad save never takes the only copy with it. */
         const val KEY_ROLLING_SAVES = "rollingSaves"
@@ -1867,7 +1867,7 @@ open class MainActivityRuntime : ComponentActivity() {
         const val ROLLING_SAVE_SLOTS_MAX = 10
 
         fun rollingSavesEnabled(): Boolean =
-            runCatching { prefs.getBoolean(KEY_ROLLING_SAVES, false) }.getOrDefault(false)
+            runCatching { prefs.getBoolean(KEY_ROLLING_SAVES, true) }.getOrDefault(true)
 
         fun rollingSaveSlots(): Int =
             runCatching { prefs.getInt(KEY_ROLLING_SAVE_SLOTS, ROLLING_SAVE_SLOTS_DEFAULT) }

@@ -470,6 +470,8 @@ fun AppTab() {
 
         BackupRestoreRows()
 
+        RollingSaveRows()
+
         ToggleRow(
             label = str("app.blockHome"),
             value = com.armsx2.ui.ScreenPinning.enabled.value,
@@ -884,6 +886,42 @@ fun AppTab() {
         )
 
         ClearCacheRow()
+    }
+}
+
+/** Rolling saves for the on-screen SAVE button: on by default, and here (not only in the save
+ *  state picker's options) so it can be found from Settings and the settings search. Writes the
+ *  same prefs the picker does, which reads them fresh each time it opens. */
+@Composable
+private fun RollingSaveRows() {
+    val prefs = MainActivityRuntime.prefs
+    var rolling by remember { mutableStateOf(MainActivityRuntime.rollingSavesEnabled()) }
+    var slots by remember { mutableStateOf(MainActivityRuntime.rollingSaveSlots()) }
+    ToggleRow(
+        label = str("savestate.rolling.label"),
+        value = rolling,
+        description = str("savestate.rolling.description"),
+        onChange = { value ->
+            rolling = value
+            prefs.edit().putBoolean(MainActivityRuntime.KEY_ROLLING_SAVES, value).apply()
+        },
+    )
+    if (rolling) {
+        IntSliderRow(
+            label = str("savestate.rollingSlots.label"),
+            value = slots,
+            min = MainActivityRuntime.ROLLING_SAVE_SLOTS_MIN,
+            max = MainActivityRuntime.ROLLING_SAVE_SLOTS_MAX,
+            description = str("savestate.rollingSlots.description"),
+            onReset = if (slots == MainActivityRuntime.ROLLING_SAVE_SLOTS_DEFAULT) null else ({
+                slots = MainActivityRuntime.ROLLING_SAVE_SLOTS_DEFAULT
+                prefs.edit().putInt(MainActivityRuntime.KEY_ROLLING_SAVE_SLOTS, slots).apply()
+            }),
+            onChange = { value ->
+                slots = value
+                prefs.edit().putInt(MainActivityRuntime.KEY_ROLLING_SAVE_SLOTS, value).apply()
+            },
+        )
     }
 }
 
