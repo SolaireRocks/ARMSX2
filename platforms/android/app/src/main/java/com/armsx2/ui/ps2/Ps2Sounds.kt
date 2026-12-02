@@ -101,7 +101,7 @@ object Ps2Sounds {
     fun playFor(event: MenuSfx.Event) {
         val name = when (event) {
             MenuSfx.Event.NAV -> if (sideways) "side" else "step"
-            MenuSfx.Event.SELECT, MenuSfx.Event.SUBMENU, MenuSfx.Event.MENU_OPEN, MenuSfx.Event.RESET,
+            MenuSfx.Event.SELECT, MenuSfx.Event.SUBMENU, MenuSfx.Event.RESET,
             MenuSfx.Event.TOGGLE_ON, MenuSfx.Event.TOGGLE_OFF -> "enter"
             MenuSfx.Event.BACK -> "back"
             MenuSfx.Event.SLIDER, MenuSfx.Event.PAGE -> "side"
