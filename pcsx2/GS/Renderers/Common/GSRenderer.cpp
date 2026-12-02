@@ -38,6 +38,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstring>
 #include <deque>
 #include <thread>
 #include <mutex>
@@ -82,6 +83,51 @@ std::unique_ptr<GSRenderer> g_gs_renderer;
 // we might be switching while the other thread reads it.
 static GSVector4 s_last_draw_rect;
 
+// The same rect with a top-left origin (s_last_draw_rect is flipped on OpenGL) as fractions of the
+// presentation size it was laid out in. Written on the GS thread, read from the UI (Android on-screen
+// controls hide over the picture), so it is packed into atomics rather than shared as a vector.
+static std::atomic<u64> s_last_draw_frac_lt{0};
+static std::atomic<u64> s_last_draw_frac_rb{0};
+
+static u64 PackFloats(float a, float b)
+{
+	u32 ua, ub;
+	std::memcpy(&ua, &a, sizeof(ua));
+	std::memcpy(&ub, &b, sizeof(ub));
+	return (static_cast<u64>(ua) << 32) | ub;
+}
+
+static void UnpackFloats(u64 v, float* a, float* b)
+{
+	const u32 ua = static_cast<u32>(v >> 32);
+	const u32 ub = static_cast<u32>(v);
+	std::memcpy(a, &ua, sizeof(ua));
+	std::memcpy(b, &ub, sizeof(ub));
+}
+
+static void StoreDrawRectFractions(const GSVector4& rect, const GSVector2i& size, bool flipped)
+{
+	if (size.x <= 0 || size.y <= 0)
+		return;
+	const float w = static_cast<float>(size.x);
+	const float h = static_cast<float>(size.y);
+	const float top = flipped ? (h - rect.w) : rect.y;
+	const float bottom = flipped ? (h - rect.y) : rect.w;
+	s_last_draw_frac_lt.store(PackFloats(rect.x / w, top / h), std::memory_order_relaxed);
+	s_last_draw_frac_rb.store(PackFloats(rect.z / w, bottom / h), std::memory_order_relaxed);
+}
+
+bool GSGetLastDrawRectFractions(float* left, float* top, float* right, float* bottom)
+{
+	const u64 lt = s_last_draw_frac_lt.load(std::memory_order_relaxed);
+	const u64 rb = s_last_draw_frac_rb.load(std::memory_order_relaxed);
+	if (lt == 0 && rb == 0)
+		return false;
+	UnpackFloats(lt, left, top);
+	UnpackFloats(rb, right, bottom);
+	return *right > *left && *bottom > *top;
+}
+
 // Last time we reset the renderer due to a GPU crash, if any.
 static Common::Timer::Value s_last_gpu_reset_time;
 
@@ -118,6 +164,8 @@ GSRenderer::GSRenderer()
 	: m_shader_time_start(Common::Timer::GetCurrentValue())
 {
 	s_last_draw_rect = GSVector4::zero();
+	s_last_draw_frac_lt.store(0, std::memory_order_relaxed);
+	s_last_draw_frac_rb.store(0, std::memory_order_relaxed);
 }
 
 GSRenderer::~GSRenderer() = default;
@@ -1318,6 +1366,7 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 				src_rect, current->GetSize(), s_display_alignment, g_gs_device->UsesLowerLeftOrigin(),
 				GetVideoMode() == GSVideoMode::SDTV_480P);
 			s_last_draw_rect = draw_rect;
+			StoreDrawRectFractions(draw_rect, pres_size, g_gs_device->UsesLowerLeftOrigin());
 
 			// MetalFX spatial upscale runs before CAS/present, and only when actually upscaling
 			// (source smaller than the on-screen draw rect). CAS can still sharpen afterward.
@@ -1718,6 +1767,7 @@ void GSRenderer::PresentCurrentFrame()
 				src_rect, current->GetSize(), s_display_alignment, g_gs_device->UsesLowerLeftOrigin(),
 				GetVideoMode() == GSVideoMode::SDTV_480P));
 			s_last_draw_rect = draw_rect;
+			StoreDrawRectFractions(draw_rect, pres_size, g_gs_device->UsesLowerLeftOrigin());
 
 			const u64 current_time = Common::Timer::GetCurrentValue();
 			const float shader_time = static_cast<float>(Common::Timer::ConvertValueToSeconds(current_time - m_shader_time_start));

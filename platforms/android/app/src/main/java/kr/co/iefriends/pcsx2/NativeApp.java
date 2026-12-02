@@ -1046,6 +1046,10 @@ public class NativeApp {
 	/** Fast-forward speed multiplier (Turbo scalar, 0.05-10.0). Set before engaging
 	 *  Turbo (speedhackLimitermode(1)); the FF-speed slider uses Unlimited (mode 4) at its top. */
 	public static native void setTurboScalar(float scalar);
+
+	/** Where the game picture sits on the surface: [left, top, right, bottom] as fractions of it, or
+	 *  null before a frame has been presented. Read by the on-screen controls' game-area masking. */
+	public static native float[] getGameDrawRect();
 	/** Custom speed / FPS cap as a percent of native (100 = full speed).
 	 *  Applies live to the running VM's frame pacer. */
 	public static native void setNominalSpeed(int percent);

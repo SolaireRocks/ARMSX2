@@ -70,6 +70,7 @@ object TouchControls {
     private const val KEY_GESTURE_DTAP_HOLD = "touch.gesture.doubleTapHold"
     private const val KEY_MULTI_RADIUS = "touch.multiRadius"
     private const val KEY_TIGHT_SHOULDERS = "touch.tightShoulders"
+    private const val KEY_HIDE_OVER_GAME = "touch.hideOverGame"
     private const val KEY_DPAD_SPACING = "touch.dpadSpacing"
     private const val KEY_FLOATING_STICK = "touch.floatingStick"
     private const val KEY_STICK_TAP_CLICK = "touch.stickTapClick"
@@ -232,6 +233,14 @@ object TouchControls {
     // circle around it, which reach well above and below the wide shoulder sprites. Persisted
     // under KEY_TIGHT_SHOULDERS. Default off.
     val tightShoulders = mutableStateOf(false)
+
+    /** Hide whatever part of the on-screen controls lies over the game picture. Drawing only: a
+     *  button half over the picture still answers touches across its whole area. Default ON. */
+    val hideOverGame = mutableStateOf(true)
+
+    /** Where the game picture sits, as fractions of the screen; null until a frame is presented.
+     *  Polled from native by TouchControlsOverlay while a game runs. */
+    val gameRect = mutableStateOf<androidx.compose.ui.geometry.Rect?>(null)
 
     // ---- Gesture control (PPSSPP-style, #SNAKEATER) --------------------------
     // Swipes and a double-tap on EMPTY screen area (never on a button — the gesture layer
@@ -988,6 +997,7 @@ object TouchControls {
         touchHaptics.value = MainActivityRuntime.prefs.getBoolean(KEY_TOUCH_HAPTICS, true)
         multiTouchRadius.floatValue = MainActivityRuntime.prefs.getFloat(KEY_MULTI_RADIUS, 0.62f).coerceIn(0.50f, 0.95f)
         tightShoulders.value = MainActivityRuntime.prefs.getBoolean(KEY_TIGHT_SHOULDERS, false)
+        hideOverGame.value = MainActivityRuntime.prefs.getBoolean(KEY_HIDE_OVER_GAME, true)
         dpadSpacing.floatValue = MainActivityRuntime.prefs.getFloat(KEY_DPAD_SPACING, 0.0f).coerceIn(0.0f, 0.35f)
         floatingStick.value = MainActivityRuntime.prefs.getBoolean(KEY_FLOATING_STICK, false)
         stickTapClick.value = MainActivityRuntime.prefs.getBoolean(KEY_STICK_TAP_CLICK, false)
@@ -1097,6 +1107,7 @@ object TouchControls {
                 .putBoolean(KEY_TOUCH_HAPTICS, touchHaptics.value)
                 .putFloat(KEY_MULTI_RADIUS, multiTouchRadius.floatValue)
                 .putBoolean(KEY_TIGHT_SHOULDERS, tightShoulders.value)
+                .putBoolean(KEY_HIDE_OVER_GAME, hideOverGame.value)
                 .putFloat(KEY_DPAD_SPACING, dpadSpacing.floatValue)
                 .putBoolean(KEY_FLOATING_STICK, floatingStick.value)
                 .putBoolean(KEY_STICK_TAP_CLICK, stickTapClick.value)
@@ -1520,6 +1531,11 @@ object TouchControls {
 
     fun setTightShoulders(enabled: Boolean) {
         tightShoulders.value = enabled
+        persist()
+    }
+
+    fun setHideOverGame(enabled: Boolean) {
+        hideOverGame.value = enabled
         persist()
     }
 

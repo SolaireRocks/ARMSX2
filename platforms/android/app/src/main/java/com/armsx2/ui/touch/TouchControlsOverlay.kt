@@ -45,6 +45,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
@@ -210,7 +212,54 @@ fun TouchControlsOverlay() {
     // shouldn't paint over the library cards.
     if (WindowImpl.showLibrary.value && !edit) return
 
-    BoxWithConstraints(Modifier.fillMaxSize()) {
+    // Hide-over-game: where the picture sits moves with aspect ratio, stretch, rotation and the
+    // portrait top-align, so ask native for it while a game is up rather than working it out here.
+    if (running && TouchControls.hideOverGame.value) {
+        LaunchedEffect(Unit) {
+            while (true) {
+                val r = runCatching { NativeApp.getGameDrawRect() }.getOrNull()
+                val rect = r?.takeIf { it.size == 4 }?.let { Rect(it[0], it[1], it[2], it[3]) }
+                if (rect != TouchControls.gameRect.value) TouchControls.gameRect.value = rect
+                delay(500)
+            }
+        }
+    }
+    // Only the drawing is masked: every button keeps its whole touch area, so one half over the
+    // picture still works there. The pause button is left out of the mask so the way into the menu
+    // never disappears. Off in the editor, which outlines the picture instead.
+    val maskRect = if (running && !edit && TouchControls.hideOverGame.value &&
+        !TouchControls.profileDialogOpen.value) TouchControls.gameRect.value else null
+    val maskPause = if (maskRect == null) null
+        else TouchControls.activeLayout.value.buttons.firstOrNull { it.id == TouchButtonId.PAUSE }
+    val maskModifier = if (maskRect == null) Modifier else Modifier
+        .graphicsLayer { compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.Offscreen }
+        .drawWithContent {
+            drawContent()
+            val gl = maskRect.left * size.width
+            val gt = maskRect.top * size.height
+            val gr = maskRect.right * size.width
+            val gb = maskRect.bottom * size.height
+            val erase: androidx.compose.ui.graphics.drawscope.DrawScope.() -> Unit = {
+                drawRect(
+                    Color.Black,
+                    topLeft = Offset(gl, gt),
+                    size = androidx.compose.ui.geometry.Size(gr - gl, gb - gt),
+                    blendMode = BlendMode.DstOut,
+                )
+            }
+            if (maskPause == null) erase() else {
+                val half = maskPause.sizeDp.dp.toPx() / 2f
+                val px = maskPause.xFrac * size.width
+                val py = maskPause.yFrac * size.height
+                clipRect(
+                    left = px - half, top = py - half, right = px + half, bottom = py + half,
+                    clipOp = androidx.compose.ui.graphics.ClipOp.Difference,
+                    block = erase,
+                )
+            }
+        }
+
+    BoxWithConstraints(Modifier.fillMaxSize().then(maskModifier)) {
         val w = maxWidth
         val h = maxHeight
         val density = LocalDensity.current
@@ -320,6 +369,26 @@ fun TouchControlsOverlay() {
                         }
                     },
             )
+        }
+
+        // Hide-over-game in the editor: outline where the picture is, so buttons can be placed
+        // knowing which parts will vanish during play.
+        val editGameRect = TouchControls.gameRect.value
+        if (edit && running && TouchControls.hideOverGame.value && editGameRect != null) {
+            androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
+                drawRect(
+                    Color.White.copy(alpha = 0.45f),
+                    topLeft = Offset(editGameRect.left * size.width, editGameRect.top * size.height),
+                    size = androidx.compose.ui.geometry.Size(
+                        editGameRect.width * size.width,
+                        editGameRect.height * size.height,
+                    ),
+                    style = androidx.compose.ui.graphics.drawscope.Stroke(
+                        width = 2.dp.toPx(),
+                        pathEffect = androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(12f, 8f)),
+                    ),
+                )
+            }
         }
 
         // Snap-grid overlay: faint square grid the widgets' centres snap to, so the user can see

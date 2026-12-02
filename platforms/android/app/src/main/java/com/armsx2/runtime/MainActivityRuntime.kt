@@ -1312,6 +1312,7 @@ open class MainActivityRuntime : ComponentActivity() {
             }
             currentGame.value = info
             launchedExternally = external
+            rememberLastGame(uri, info)
             // Counted in the console's play history, as the console counts each disc it boots
             // (PS2 Mode's startup builds its towers from it).
             runCatching { com.armsx2.ui.ps2.Ps2History.record(info?.serial) }
@@ -1341,7 +1342,11 @@ open class MainActivityRuntime : ComponentActivity() {
                 return
             }
             val queued = pendingExternalLaunch.value
-            if (queued.isNullOrEmpty()) return
+            if (queued.isNullOrEmpty()) {
+                resumeLastGameIfArmed()
+                return
+            }
+            resumeArmed = false
             pendingExternalLaunch.value = null
             // Launching from a frontend (Cocoon/Daijisho/ES-DE) used to pass a null GameInfo,
             // so settingsKey was null and launchGame resolved GLOBAL settings — per-game
@@ -1869,6 +1874,103 @@ open class MainActivityRuntime : ComponentActivity() {
         const val ROLLING_SAVE_SLOTS_DEFAULT = 3
         const val ROLLING_SAVE_SLOTS_MIN = 2
         const val ROLLING_SAVE_SLOTS_MAX = 10
+
+        // ---- Resume on start --------------------------------------------------------------
+        // A cold start boots the game played last and loads its newest save state (a numbered
+        // slot, a rolling save or an autosave, whichever was written last). Default on.
+        const val KEY_RESUME_ON_START = "resume.onStart"
+        private const val KEY_RESUME_LAUNCH = "resume.last.launchPath"
+        private const val KEY_RESUME_URI = "resume.last.uri"
+        private const val KEY_RESUME_TITLE = "resume.last.title"
+        private const val KEY_RESUME_SERIAL = "resume.last.serial"
+        private const val KEY_RESUME_EXT = "resume.last.ext"
+        private const val KEY_RESUME_PLATFORM = "resume.last.platform"
+
+        fun resumeOnStartEnabled(): Boolean =
+            runCatching { prefs.getBoolean(KEY_RESUME_ON_START, true) }.getOrDefault(true)
+
+        /** Set by the first onCreate of the process when nothing else asked for a game (no
+         *  frontend intent, no restored activity); used up by [resumeLastGameIfArmed]. */
+        @Volatile private var resumeArmed = false
+        @Volatile private var resumeDecided = false
+
+        private fun rememberLastGame(launchPath: String, info: GameInfo?) {
+            runCatching {
+                prefs.edit()
+                    .putString(KEY_RESUME_LAUNCH, launchPath)
+                    .putString(KEY_RESUME_URI, info?.uri?.toString() ?: launchPath)
+                    .putString(KEY_RESUME_TITLE, info?.title)
+                    .putString(KEY_RESUME_SERIAL, info?.serial)
+                    .putString(KEY_RESUME_EXT, info?.extension)
+                    .putString(KEY_RESUME_PLATFORM, info?.platform?.key)
+                    .apply()
+            }
+        }
+
+        private fun lastGameInfo(launchPath: String): GameInfo {
+            val uriString = prefs.getString(KEY_RESUME_URI, null)?.takeIf { it.isNotBlank() } ?: launchPath
+            val name = launchPath.substringAfterLast('/').substringAfterLast(':')
+            return GameInfo(
+                // A bare path goes through fromFile: parsed as a URI, a '#' or '?' in it would cut it short.
+                uri = if (uriString.startsWith("/")) Uri.fromFile(java.io.File(uriString)) else uriString.toUri(),
+                title = prefs.getString(KEY_RESUME_TITLE, null)?.takeIf { it.isNotBlank() }
+                    ?: name.substringBeforeLast('.').ifBlank { name },
+                serial = prefs.getString(KEY_RESUME_SERIAL, null)?.takeIf { it.isNotBlank() },
+                extension = prefs.getString(KEY_RESUME_EXT, null)
+                    ?: name.substringAfterLast('.', "").uppercase(),
+                platform = com.armsx2.GamePlatform.fromKey(prefs.getString(KEY_RESUME_PLATFORM, null)),
+            )
+        }
+
+        /** Whether the game file can still be opened: a moved or deleted game is left alone. */
+        private fun lastGameReachable(context: Context, launchPath: String): Boolean = runCatching {
+            if (launchPath.startsWith("/")) return@runCatching java.io.File(launchPath).isFile
+            val uri = launchPath.toUri()
+            if (uri.scheme == "content") {
+                context.contentResolver.openFileDescriptor(uri, "r")?.use { true } ?: false
+            } else {
+                java.io.File(uri.path ?: launchPath).isFile
+            }
+        }.getOrDefault(false)
+
+        private fun resumeLastGameIfArmed() {
+            if (!resumeArmed) return
+            resumeArmed = false
+            if (!resumeOnStartEnabled() || eState.value != EmuState.STOPPED) return
+            val activity = instance ?: return
+            val context = activity.applicationContext
+            val launchPath = prefs.getString(KEY_RESUME_LAUNCH, null)?.takeIf { it.isNotBlank() } ?: return
+            val game = lastGameInfo(launchPath)
+            // Off the main thread: opening the file and walking the save folders both touch storage.
+            Thread {
+                if (!lastGameReachable(context, launchPath)) {
+                    println("@@ANDROID_RESUME@@ skipped: last game unreachable")
+                    return@Thread
+                }
+                val serial = game.serial
+                val newest = if (serial == null) null else runCatching {
+                    com.armsx2.ui.saves.SaveCatalog.scan(context)
+                        .filter { !it.isBackup && it.canLoad && it.serial.equals(serial, ignoreCase = true) }
+                        .maxByOrNull { it.modified }
+                }.getOrNull()
+                activity.runOnUiThread {
+                    // Something else started in the meantime (the user tapped a game): leave it.
+                    if (eState.value != EmuState.STOPPED) return@runOnUiThread
+                    println("@@ANDROID_RESUME@@ title=${game.title} save=${newest?.file?.name ?: "<none>"}")
+                    val onResult = { ok: Boolean ->
+                        if (!ok) com.armsx2.ui.ps2.ps2Toast(context, com.armsx2.i18n.I18n.get("savestate.error.load"), long = true)
+                    }
+                    val autosave = newest?.id?.takeIf { it.kind == com.armsx2.ui.saves.SaveKind.Autosave }?.autosaveIndex
+                    val savePath = newest?.file?.absolutePath
+                    val queued = when {
+                        autosave != null -> launchGameFromAutosave(game, autosave, onResult)
+                        savePath != null -> launchGameFromSaveFile(game, savePath, onResult)
+                        else -> false
+                    }
+                    if (!queued) launchGame(launchPath, game)
+                }
+            }.start()
+        }
 
         fun rollingSavesEnabled(): Boolean =
             runCatching { prefs.getBoolean(KEY_ROLLING_SAVES, true) }.getOrDefault(true)
@@ -3011,6 +3113,12 @@ open class MainActivityRuntime : ComponentActivity() {
         if (isAndroidEmulator()) {
             eState.value = EmuState.EMULATOR_UNSUPPORTED
             println("DEVICE_UNSUPPORTED")
+        }
+        // Resume on start: once per process, and only when nothing else is asking for a game.
+        if (!resumeDecided) {
+            resumeDecided = true
+            resumeArmed = savedInstanceState == null && extractLaunchUri(intent) == null &&
+                eState.value == EmuState.STOPPED
         }
         handleExternalLaunchIntent(intent)
         setContent {

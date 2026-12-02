@@ -482,6 +482,8 @@ fun AppTab() {
 
         BackupRestoreRows()
 
+        ResumeOnStartRow()
+
         RollingSaveRows()
 
         ToggleRow(
@@ -958,6 +960,21 @@ fun AppTab() {
 /** Rolling saves for the on-screen SAVE button: on by default, and here (not only in the save
  *  state picker's options) so it can be found from Settings and the settings search. Writes the
  *  same prefs the picker does, which reads them fresh each time it opens. */
+/** Resume on start: a cold start boots the game played last and loads its newest save state. */
+@Composable
+private fun ResumeOnStartRow() {
+    var on by remember { mutableStateOf(MainActivityRuntime.resumeOnStartEnabled()) }
+    ToggleRow(
+        label = str("app.resumeOnStart"),
+        value = on,
+        description = str("app.resumeOnStart.desc"),
+        onChange = { value ->
+            on = value
+            MainActivityRuntime.prefs.edit().putBoolean(MainActivityRuntime.KEY_RESUME_ON_START, value).apply()
+        },
+    )
+}
+
 @Composable
 private fun RollingSaveRows() {
     val prefs = MainActivityRuntime.prefs

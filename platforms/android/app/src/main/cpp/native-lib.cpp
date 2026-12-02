@@ -1968,9 +1968,34 @@ Java_kr_co_iefriends_pcsx2_NativeApp_setTurboScalar(JNIEnv *env, jclass clazz, j
     // applies the new speed live.
     const float scalar = std::clamp(static_cast<float>(p_scalar), 0.05f, 10.0f);
     Host::RunOnCPUThread([scalar]() {
-        if (VMManager::HasValidVM())
-            EmuConfig.EmulationSpeed.TurboScalar = scalar;
+        if (!VMManager::HasValidVM())
+            return;
+        EmuConfig.EmulationSpeed.TurboScalar = scalar;
+        // SetLimiterMode returns early when the mode is unchanged, so switching from one capped
+        // fast-forward speed to another (Turbo -> Turbo) left the old speed running. Re-pace
+        // here so a new scalar takes effect while Turbo is already engaged.
+        if (VMManager::GetLimiterMode() == LimiterModeType::Turbo)
+            VMManager::UpdateTargetSpeed();
     });
+}
+
+extern "C"
+JNIEXPORT jfloatArray JNICALL
+Java_kr_co_iefriends_pcsx2_NativeApp_getGameDrawRect(JNIEnv *env, jclass clazz) {
+    // Where the game picture sits on the surface, as [left, top, right, bottom] fractions of it
+    // (top-left origin), or null before a frame is presented. The on-screen controls hide the
+    // parts of buttons that lie over the picture. Lock-free on the native side; safe from any thread.
+    if (!VMManager::HasValidVM())
+        return nullptr;
+    float l, t, r, b;
+    if (!GSGetLastDrawRectFractions(&l, &t, &r, &b))
+        return nullptr;
+    jfloatArray out = env->NewFloatArray(4);
+    if (!out)
+        return nullptr;
+    const jfloat vals[4] = {l, t, r, b};
+    env->SetFloatArrayRegion(out, 0, 4, vals);
+    return out;
 }
 
 extern "C"

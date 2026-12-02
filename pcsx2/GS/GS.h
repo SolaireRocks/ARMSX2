@@ -193,6 +193,8 @@ void GSgetTitleStats(std::string& info);
 void GSTranslateWindowToDisplayCoordinates(float window_x, float window_y, float* display_x, float* display_y);
 void GSTranslateWindowToDisplayCoordinatesUnclamped(float window_x, float window_y, float* display_x, float* display_y);
 void GSTranslateDisplayToWindowCoordinates(float display_x, float display_y, float* window_x, float* window_y);
+/// The game picture as fractions (0..1) of the presentation area, top-left origin. False until a frame is presented.
+bool GSGetLastDrawRectFractions(float* left, float* top, float* right, float* bottom);
 
 void GSUpdateConfig(const Pcsx2Config::GSOptions& new_config);
 void GSSetSoftwareRendering(bool software_renderer, GSInterlaceMode new_interlace);
