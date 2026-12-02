@@ -59,6 +59,7 @@ import com.armsx2.MemoryCardBackup
 import com.armsx2.PlayTime
 import com.armsx2.i18n.str
 import com.armsx2.input.ControllerMappings
+import com.armsx2.input.ControllerPreviewState
 import com.armsx2.input.HotkeyHoldState
 import com.armsx2.input.SoftKeyboard
 import com.armsx2.runtime.MainActivityRuntime.Companion.internalBiosDir
@@ -1311,6 +1312,9 @@ open class MainActivityRuntime : ComponentActivity() {
             }
             currentGame.value = info
             launchedExternally = external
+            // Counted in the console's play history, as the console counts each disc it boots
+            // (PS2 Mode's startup builds its towers from it).
+            runCatching { com.armsx2.ui.ps2.Ps2History.record(info?.serial) }
             // Arm a one-shot auto-load of the autosave state for this boot (fired by
             // onVmRunning once the game's CRC is set). Set here — not in start() — so
             // a manual Reset Game (which re-enters start() directly) doesn't re-load.
@@ -2268,6 +2272,18 @@ open class MainActivityRuntime : ComponentActivity() {
 
             copyAssetAll(applicationContext, "resources")
 
+            // The pictures in resources/ (the fullscreen UI's icons and backgrounds) are the core's,
+            // not the player's: a .nomedia keeps them out of the phone's gallery. Only that folder:
+            // screenshots and covers stay in the gallery. The folder is scanned once as the file goes
+            // in, so pictures the gallery already listed leave it now rather than at its next scan.
+            runCatching {
+                val res = File(root, "resources")
+                val nomedia = File(res, ".nomedia")
+                if (res.isDirectory && !nomedia.exists() && nomedia.createNewFile()) {
+                    android.media.MediaScannerConnection.scanFile(applicationContext, arrayOf(res.absolutePath), null, null)
+                }
+            }
+
             // On any new install of the app, drop what GPU caches from before the stamped format left
             // (LegacyGpuCache). The current caches stay: each carries the stamps of what it depends on and
             // discards itself on a mismatch, so a wipe here only made every game compile everything again
@@ -2809,6 +2825,7 @@ open class MainActivityRuntime : ComponentActivity() {
         com.armsx2.i18n.I18n.init(applicationContext)
         applyEmulationOrientation()
         com.armsx2.CoverArtStyle.load()
+        com.armsx2.CoverSource.load()
         com.armsx2.GridLabels.load()
         com.armsx2.EnglishTitles.load()
         com.armsx2.CustomNames.load()
@@ -2873,6 +2890,7 @@ open class MainActivityRuntime : ComponentActivity() {
         setupComplete.value = prefs.getBoolean("setupComplete", false)
         systemDir.value = prefs.getString("systemDir", null)
         bios.value = prefs.getString("bios", null)
+        com.armsx2.ui.ps2.Ps2Mode.load()
         biosDir.value = prefs.getString("biosDir", null)
         // Load roms folders. New format: JSON array under "romsDirs" pref.
         // Legacy format: single string under "roms" pref (pre-multi-dir).
@@ -3539,6 +3557,22 @@ open class MainActivityRuntime : ComponentActivity() {
                 ),
             )
         }
+        // Controller Preview (the Controls screen's, or PS2 Mode's): sample the press before PS2
+        // Mode's menus or any nav/capture path can act on it, and while capture is on keep the
+        // button from the menus. The system BACK key is left alone, and holding B hands the pad
+        // back ([ControllerPreviewState]).
+        if (ControllerPreviewState.active.value &&
+            ControllerMappings.capturePadAction.value == null &&
+            !ControllerMappings.padCapturing.value &&
+            ControllerMappings.captureHotkey.value == null &&
+            (event.isFromSource(InputDevice.SOURCE_GAMEPAD) ||
+                event.isFromSource(InputDevice.SOURCE_JOYSTICK))
+        ) {
+            ControllerPreviewState.onKey(event, event.keyCode)
+            if (ControllerPreviewState.captureInput.value && event.keyCode != KeyEvent.KEYCODE_BACK) return true
+        }
+        // PS2 Mode's menus take the pad while it is up and no game runs.
+        if (com.armsx2.ui.ps2.Ps2Input.onKey(event)) return true
         val kc = event.keyCode
         if (kc != KeyEvent.KEYCODE_UNKNOWN) {
             when (event.action) {
@@ -3778,7 +3812,7 @@ open class MainActivityRuntime : ComponentActivity() {
                         if (event.repeatCount == 0) com.armsx2.ui.home.LibraryKeyboard.press()
                     KeyEvent.KEYCODE_BUTTON_X ->
                         if (event.repeatCount == 0) com.armsx2.ui.home.LibraryKeyboard.backspace()
-                    KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_BACK ->
+                    KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_ESCAPE ->
                         if (event.repeatCount == 0) com.armsx2.ui.home.LibraryKeyboard.close()
                 }
             }
@@ -4876,6 +4910,20 @@ open class MainActivityRuntime : ComponentActivity() {
         // feed the row. Pure observation — nothing is consumed, and the flag is only set while
         // those rows are on screen.
         if (ControllerMappings.triggerMonitorActive) noteTriggerLive(ev)
+        // Controls-screen Preview: sample axes/sticks/triggers before the frontend-nav path
+        // consumes the motion, and while capture is on keep the stick from scrolling the
+        // settings list the diagram is being watched in.
+        // Only a pad's: a stylus hovering or a mouse would otherwise become the controller shown.
+        if (ControllerPreviewState.active.value &&
+            ControllerMappings.capturePadAction.value == null &&
+            !ControllerMappings.padCapturing.value &&
+            ControllerMappings.captureHotkey.value == null &&
+            (ev.isFromSource(InputDevice.SOURCE_GAMEPAD) ||
+                ev.isFromSource(InputDevice.SOURCE_JOYSTICK))
+        ) {
+            notePreviewMotion(ev)
+            if (ControllerPreviewState.captureInput.value) return true
+        }
         // While (re)binding a pad button or a hotkey, the physical D-pad on many
         // handhelds (AYN Odin 3, RP6, etc.) arrives HERE as a HAT *axis*, never as
         // a key in dispatchKeyEvent — so the capture (which only listens for key
@@ -5128,6 +5176,22 @@ open class MainActivityRuntime : ComponentActivity() {
         }
     }
 
+    /** Feed the Controls screen's Preview diagram. Reads the same resolved axes gameplay does,
+     *  so the picture shows what the pad actually sends: the right stick on RX/RY for a pad that
+     *  has no Z/RZ, and the triggers on whichever axis this device really uses. */
+    private fun notePreviewMotion(ev: MotionEvent) {
+        val (rightXAxis, rightYAxis) = rightStickAxes(ev.deviceId)
+        ControllerPreviewState.onMotion(
+            ev,
+            ev.getAxisValue(MotionEvent.AXIS_X),
+            ev.getAxisValue(MotionEvent.AXIS_Y),
+            ev.getAxisValue(rightXAxis),
+            ev.getAxisValue(rightYAxis),
+            triggerTravel(ev, left = true),
+            triggerTravel(ev, left = false),
+        )
+    }
+
     /** True when this pad reports the [left]/right trigger as an ANALOG AXIS at all. False for
      *  pads whose L2/R2 are key events only (a Switch Pro Controller), where the key path is the
      *  one and only signal and must keep driving the pad. */
@@ -5323,6 +5387,9 @@ open class MainActivityRuntime : ComponentActivity() {
         // Mirror the key-event routing priority so the analog stick drives every
         // surface the D-pad does.
         when {
+            // PS2 Mode powering down: its keys are held back (Ps2Input.onKey), and so is the stick
+            // and a HAT D-pad, which would move the library's highlight behind the intro.
+            com.armsx2.ui.ps2.Ps2Shutdown.running.value -> Unit
             com.armsx2.ui.home.LibraryKeyboard.visible.value -> {
                 // Controller search keyboard owns the stick/HAT/D-pad while it's up
                 // (this is the RP6 path — its D-pad arrives here as a HAT axis).
@@ -5336,6 +5403,8 @@ open class MainActivityRuntime : ComponentActivity() {
                 // already wins here for free.
                 modalNavMove(dx, dy)
             }
+            // PS2 Mode's menus, out of a game: the stick and a HAT D-pad move them as the D-pad keys do.
+            com.armsx2.ui.ps2.Ps2Input.takesNav() -> com.armsx2.ui.ps2.Ps2Input.nav(dx, dy)
             com.armsx2.ui.settingshub.SettingsSearch.visible.value -> {
                 // Settings-search result browse (keyboard dismissed): vertical list nav.
                 if (dy != 0) com.armsx2.ui.settingshub.SettingsSearch.move(if (dy < 0) -1 else 1)

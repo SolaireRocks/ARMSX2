@@ -22,6 +22,7 @@
 #include "pcsx2/CDVD/IsoReader.h" // ISO extraction for host: quick-loading setups
 #include "pcsx2/CDVD/CDVD.h" // cdvdSaveNVRAM (flush BIOS NVM on background)
 #include "SIO/Memcard/MemoryCardFile.h"
+#include "SIO/Memcard/MemoryCardFolder.h"
 #include "SIO/Sio.h" // MemcardBusy — save-state refusal reason
 #include "pcsx2/Patch.h"
 #include "pcsx2/R5900.h"
@@ -1121,6 +1122,17 @@ Java_kr_co_iefriends_pcsx2_NativeApp_getFPS(JNIEnv *env, jclass clazz) {
     return (jfloat)PerformanceMetrics::GetFPS();
 }
 
+// The FPS the OSD shows, for the second screen's FPS tile. Contributed by LuK1337 (PR #1092).
+extern "C"
+JNIEXPORT jfloat JNICALL
+Java_kr_co_iefriends_pcsx2_NativeApp_getInternalFPS(JNIEnv*, jclass) {
+    if (!VMManager::HasValidVM())
+        return 0.0f;
+    if (PerformanceMetrics::GetInternalFPSMethod() == PerformanceMetrics::InternalFPSMethod::None)
+        return -1.0f;
+    return static_cast<jfloat>(PerformanceMetrics::GetInternalFPS());
+}
+
 extern "C"
 JNIEXPORT jfloat JNICALL
 Java_kr_co_iefriends_pcsx2_NativeApp_getNominalFrameRate(JNIEnv*, jclass) {
@@ -1452,15 +1464,27 @@ static void ArcadeInsertCoin(u32 player) {
 	});
 }
 
+// A gun game's test menu buttons, the player's only while the Test switch is on (ArcadeOwnedBits).
+static constexpr u16 ARCADE_TEST_MENU_BITS = JVS_BTN_UP | JVS_BTN_DOWN | JVS_BTN_1 | JVS_BTN_2;
+
 // The switches this player's controls own in the current game: everything, except on a light gun
 // game, where the gun's sensor bit belongs to ACJV's aim code and the rest of the word is unwired.
+// Service is the player's there too (as ArcadeInput has it): it is the way through the test menus,
+// and left out, the in-game menu's Service never reached a gun game (Cobra's test menu could not be
+// moved through). With the Test switch on, the test menu's own buttons are the player's too: the
+// lever's Up and Down (the cabinet's select buttons) and Buttons 1 and 2 (the SYSTEM 256 TESTMODE's
+// Enter is 1P Button 1, a gun cabinet's Enter switch), less any that is one of the gun's switches.
 static u16 ArcadeOwnedBits(u32 player) {
 	if (ACJV::GetMode() != JVS_MODE::LIGHTGUN)
 		return 0xFFFF;
 	const GunMapping& gm = ACJV::GetGunMapping();
 	const u16 start = (player == 0) ? gm.p1_start : gm.p2_start;
-	return static_cast<u16>(((player == 0) ? (gm.p1_trigger | gm.pedal) : gm.p2_trigger) |
-		(start ? start : static_cast<u16>(JVS_BTN_START)));
+	const u16 gun = static_cast<u16>(gm.sensor | gm.pedal | gm.p1_trigger | gm.p2_trigger | gm.link_2p);
+	u16 owned = static_cast<u16>(((player == 0) ? (gm.p1_trigger | gm.pedal) : gm.p2_trigger) |
+		(start ? start : static_cast<u16>(JVS_BTN_START)) | JVS_BTN_SERVICE);
+	if (ACJV::GetDIPSwitchState(0))
+		owned |= static_cast<u16>(ARCADE_TEST_MENU_BITS & ~gun);
+	return owned;
 }
 
 static void ArcadeCommit(u32 player) {
@@ -1518,10 +1542,23 @@ static void ArcadeApplyPad(u32 player) {
 			const GunMapping& gm = ACJV::GetGunMapping();
 			const u16 trigger = (player == 0) ? gm.p1_trigger : gm.p2_trigger;
 			const u16 start = (player == 0) ? gm.p1_start : gm.p2_start;
-			if (ArcadeHeld(p, GIB::R2) || ArcadeHeld(p, GIB::Cross))
+			// In the test menu Cross is its Enter rather than a shot (Cobra's trigger is the Left line, which
+			// a menu may read as one); R2 still fires there.
+			const bool testMenu = ACJV::GetDIPSwitchState(0);
+			if (ArcadeHeld(p, GIB::R2) || (!testMenu && ArcadeHeld(p, GIB::Cross)))
 				bits |= trigger;
 			if (ArcadeHeld(p, GIB::Start))
 				bits |= start ? start : static_cast<u16>(JVS_BTN_START);
+			// The test menu's buttons (they reach the board only while the Test switch is on): Up and
+			// Down select, Cross or Square is Button 1 (Enter), Triangle Button 2.
+			if (ArcadeHeld(p, GIB::DPadUp))
+				bits |= JVS_BTN_UP;
+			if (ArcadeHeld(p, GIB::DPadDown))
+				bits |= JVS_BTN_DOWN;
+			if ((testMenu && ArcadeHeld(p, GIB::Cross)) || ArcadeHeld(p, GIB::Square))
+				bits |= JVS_BTN_1;
+			if (ArcadeHeld(p, GIB::Triangle))
+				bits |= JVS_BTN_2;
 			const bool pedal = ArcadeHeld(p, GIB::L1) || ArcadeHeld(p, GIB::L2);
 			if (player == 0)
 			{
@@ -3126,6 +3163,15 @@ JNIEXPORT void JNICALL
 Java_kr_co_iefriends_pcsx2_NativeApp_arcadeToggleTest(JNIEnv*, jclass) {
     if (!VMManager::HasValidVM() || !Arcade::IsActive())
         return;
+    // A gun game's test menu buttons reach the board only in the test menu (ArcadeOwnedBits): let go of
+    // them as the switch flips, so none stays held once they are no longer the pad's to release.
+    if (ACJV::GetMode() == JVS_MODE::LIGHTGUN) {
+        std::lock_guard<std::mutex> lk(s_pad_mutex);
+        const GunMapping& gm = ACJV::GetGunMapping();
+        const u16 gun = static_cast<u16>(gm.sensor | gm.pedal | gm.p1_trigger | gm.p2_trigger | gm.link_2p);
+        for (u32 player = 0; player < 2; player++)
+            ACJV::SetButtonState(player, static_cast<u16>(ARCADE_TEST_MENU_BITS & ~gun), false);
+    }
     Host::RunOnCPUThread([]() {
         if (Arcade::IsActive())
             ACJV::ToggleDIPSwitchState(0);
@@ -4078,6 +4124,13 @@ bool FileSystem::CreateFileViaJava(const char* path)
     return CallJavaFileBooleanMethod(s_createFilePath_mid, path);
 }
 
+// A pause asked for while a game is still starting (the in-game menu opened the moment it boots, the
+// app sent to the background): there is no valid VM until Initialize() returns, so pause() dropped
+// it and the game ran on behind the menu. Kept here, and applied as the VM is first set running;
+// resume() drops it.
+static std::atomic<bool> s_vm_booting{false};
+static std::atomic<bool> s_pause_after_boot{false};
+
 extern "C"
 JNIEXPORT jboolean JNICALL
 Java_kr_co_iefriends_pcsx2_NativeApp_runVMThread(JNIEnv *env, jclass clazz,
@@ -4173,6 +4226,8 @@ Java_kr_co_iefriends_pcsx2_NativeApp_runVMThread(JNIEnv *env, jclass clazz,
     GSDumpReplayer::SetIsDumpRunner(false);
 
     Error boot_error;
+    s_pause_after_boot.store(false, std::memory_order_release);
+    s_vm_booting.store(true, std::memory_order_release);
     BeginBootReports(BootReportPhase::VMInit);
     const VMBootResult boot_result = VMManager::Initialize(boot_params, &boot_error);
     std::string boot_reports = EndBootReports();
@@ -4219,6 +4274,10 @@ Java_kr_co_iefriends_pcsx2_NativeApp_runVMThread(JNIEnv *env, jclass clazz,
         GSSetPresentCapSuspended(false);
         VMState _vmState = VMState::Running;
         VMManager::SetState(_vmState);
+        // A pause asked for while it booted (s_pause_after_boot). From here pause() finds a valid VM.
+        s_vm_booting.store(false, std::memory_order_release);
+        if (s_pause_after_boot.exchange(false, std::memory_order_acq_rel))
+            VMManager::SetPaused(true);
         ////
         while (true) {
             if (s_stop_requested.load(std::memory_order_acquire)) {
@@ -4267,6 +4326,8 @@ Java_kr_co_iefriends_pcsx2_NativeApp_runVMThread(JNIEnv *env, jclass clazz,
     }
     else
     {
+        s_vm_booting.store(false, std::memory_order_release);
+        s_pause_after_boot.store(false, std::memory_order_release);
         Console.Error("@@ANDROID_VM_INIT_FAILED@@ result=%d error=%s",
             static_cast<int>(boot_result), boot_error.GetDescription().c_str());
         // A render device that fails to open leaves only "Failed to initialize GS." in boot_error;
@@ -4287,7 +4348,15 @@ extern "C"
 JNIEXPORT void JNICALL
 Java_kr_co_iefriends_pcsx2_NativeApp_pause(JNIEnv *env, jclass clazz) {
     if (!VMManager::HasValidVM())
-        return;
+    {
+        // Still booting: kept, and applied as the VM is first set running (s_pause_after_boot).
+        if (s_vm_booting.load(std::memory_order_acquire))
+            s_pause_after_boot.store(true, std::memory_order_release);
+        // The boot may have finished in between, after it looked: then this pause goes the usual way
+        // below (which does nothing to a VM that is already paused).
+        if (!VMManager::HasValidVM())
+            return;
+    }
 
     const VMState state = VMManager::GetState();
     if (state == VMState::Running)
@@ -4351,6 +4420,8 @@ Java_kr_co_iefriends_pcsx2_NativeApp_pause(JNIEnv *env, jclass clazz) {
 extern "C"
 JNIEXPORT void JNICALL
 Java_kr_co_iefriends_pcsx2_NativeApp_resume(JNIEnv *env, jclass clazz) {
+    // A pause still waiting on the boot is called off (the menu closed before the game was up).
+    s_pause_after_boot.store(false, std::memory_order_release);
     if (!VMManager::HasValidVM())
         return;
 
@@ -7538,6 +7609,25 @@ Java_kr_co_iefriends_pcsx2_NativeApp_setShaderChainParams(
     }
 
     GSDevice::SetShaderChainParams(std::move(preset), std::move(params));
+
+    // The values reach the screen with the next frame drawn. Paused behind the menu, no frame
+    // comes: draw the paused one again with them, on the CPU thread as this file's other ring
+    // pushes are, so a slider shows its change as it moves.
+    if (VMManager::HasValidVM() && VMManager::GetState() == VMState::Paused)
+    {
+        // One redraw waiting at a time: a dragged slider sends values faster than frames are drawn,
+        // and each queued a redraw of its own. The one waiting draws with the newest values, and a
+        // value that comes while it draws queues the next.
+        static std::atomic<bool> s_redraw_queued{false};
+        if (!s_redraw_queued.exchange(true))
+        {
+            Host::RunOnCPUThread([]() {
+                s_redraw_queued.store(false);
+                if (VMManager::HasValidVM() && VMManager::GetState() == VMState::Paused)
+                    MTGS::PresentCurrentFrame();
+            });
+        }
+    }
 }
 
 // ---- texture-pack tar+zstd streaming decoder ------------------------------------------------
@@ -7675,4 +7765,57 @@ Java_kr_co_iefriends_pcsx2_NativeApp_zstdDecoderDecode(
 	if (zo.pos > 0)
 		env->SetByteArrayRegion(out, out_off, static_cast<jsize>(zo.pos), out_buf.data());
 	return static_cast<jint>(zo.pos);
+}
+
+
+// ---- PS2 Mode's Browser: copying and deleting a file memory card's saves ----
+//
+// A save is changed the way PCSX2's own card conversion moves a card between its two forms: the
+// 8 MB file card is turned into a folder card (each save a folder of files), the save's folder is
+// copied or removed there (by the Java side), and the folder card is turned back into a file card.
+// The card's file system is only ever written by the core's FolderMemoryCard, never by hand.
+
+// The 8 MB file memory card [p_file] as a folder card at [p_folder] (which must not exist yet).
+// False when the card is not an 8 MB card with ECC or could not be read. As the conversion does,
+// a dry run first, so a damaged card fails before anything is written.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_kr_co_iefriends_pcsx2_NativeApp_memcardFileToFolder(JNIEnv* env, jclass, jstring p_file, jstring p_folder) {
+    const std::string file = GetJavaString(env, p_file);
+    const std::string folder = GetJavaString(env, p_folder);
+    if (file.empty() || folder.empty())
+        return JNI_FALSE;
+    std::optional<std::vector<u8>> src = FileSystem::ReadBinaryFile(file.c_str());
+    if (!src.has_value() || src->size() != static_cast<size_t>(FolderMemoryCard::TotalSizeRaw))
+        return JNI_FALSE;
+    Pcsx2Config::McdOptions config;
+    config.Enabled = true;
+    config.Type = MemoryCardType::Folder;
+    FolderMemoryCard card;
+    for (int pass = 0; pass < 2; pass++) {
+        card.Open(folder, config, 0, false, "", pass == 0);
+        for (size_t a = 0; a < src->size(); a += FolderMemoryCard::PageSizeRaw)
+            card.Save(src->data() + a, static_cast<u32>(a), FolderMemoryCard::PageSizeRaw);
+        card.Close();
+    }
+    return JNI_TRUE;
+}
+
+// The folder card [p_folder] as an 8 MB file memory card, written to [p_file].
+extern "C" JNIEXPORT jboolean JNICALL
+Java_kr_co_iefriends_pcsx2_NativeApp_memcardFolderToFile(JNIEnv* env, jclass, jstring p_folder, jstring p_file) {
+    const std::string folder = GetJavaString(env, p_folder);
+    const std::string file = GetJavaString(env, p_file);
+    if (file.empty() || folder.empty())
+        return JNI_FALSE;
+    Pcsx2Config::McdOptions config;
+    config.Enabled = true;
+    config.Type = MemoryCardType::Folder;
+    FolderMemoryCard card;
+    card.Open(folder, config, (8 * 1024 * 1024) / FolderMemoryCard::ClusterSize, false, "");
+    const size_t capacity = static_cast<size_t>(card.GetSizeInClusters()) * FolderMemoryCard::ClusterSizeRaw;
+    std::vector<u8> out(capacity);
+    for (size_t a = 0; a < capacity; a += FolderMemoryCard::PageSizeRaw)
+        card.Read(out.data() + a, static_cast<u32>(a), FolderMemoryCard::PageSizeRaw);
+    card.Close(false);
+    return FileSystem::WriteBinaryFile(file.c_str(), out.data(), out.size()) ? JNI_TRUE : JNI_FALSE;
 }
