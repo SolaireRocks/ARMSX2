@@ -14,6 +14,7 @@
 #include "SPU2/Debug.h"
 #include "SPU2/defs.h"
 #include "SPU2/Dma.h"
+#include "SPU2/FFMusic.h"
 #include "SPU2/regs.h"
 #include "SPU2/spu2.h"
 
@@ -1588,6 +1589,7 @@ void StartVoices(int core, u32 value)
 			continue;
 
 		Cores[core].Voices[vc].Start();
+		SPU2::FFMusic::OnKeyOn(core, vc, Cores[core].Voices[vc].StartA, Cores[core].Voices[vc].Pitch);
 
 		if (IsDevBuild)
 		{

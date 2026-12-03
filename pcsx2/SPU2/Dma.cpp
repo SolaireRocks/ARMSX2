@@ -4,6 +4,7 @@
 #include "SPU2/defs.h"
 #include "SPU2/Debug.h"
 #include "SPU2/Dma.h"
+#include "SPU2/FFMusic.h"
 #include "SPU2/spu2.h"
 #include "R3000A.h"
 #include "IopHw.h"
@@ -509,6 +510,7 @@ void V_Core::DoDMAwrite(u16* pMem, u32 size)
 	}
 	else
 	{
+		SPU2::FFMusic::OnUpload(ActiveTSA, size);
 		PlainDMAWrite(pMem, size);
 		Regs.STATX &= ~0x80;
 		Regs.STATX |= 0x400;

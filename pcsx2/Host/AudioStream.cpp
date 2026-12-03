@@ -558,6 +558,12 @@ void AudioStream::ReadFrames(SampleType* samples, u32 num_frames)
 			samples[i] *= volume_mult;
 		}
 	}
+
+	if (const OverlayMixer overlay = m_overlay_mixer.load(std::memory_order_acquire))
+	{
+		overlay(samples, num_frames, m_output_channels, GetBufferedFramesRelaxed(),
+			GetPendingInputChunks() * CHUNK_SIZE + m_stretch_latency_frames.load(std::memory_order_relaxed));
+	}
 }
 
 void AudioStream::StereoSampleReaderImpl(SampleType* dest, const SampleType* src, u32 num_frames)
@@ -887,6 +893,8 @@ void AudioStream::StretchAllocate()
 	m_soundtouch->setSetting(SETTING_OVERLAP_MS, m_parameters.stretch_overlap_ms);
 
 	m_soundtouch->setTempo(m_nominal_rate.load(std::memory_order_relaxed));
+	m_stretch_latency_frames.store(static_cast<u32>(std::max(0, m_soundtouch->getSetting(SETTING_INITIAL_LATENCY))),
+		std::memory_order_relaxed);
 
 	m_stretch_reset.store(STRETCH_RESET_THRESHOLD, std::memory_order_relaxed);
 	m_stretch_inactive = false;
@@ -901,6 +909,7 @@ void AudioStream::StretchAllocate()
 void AudioStream::StretchDestroy()
 {
 	m_soundtouch.reset();
+	m_stretch_latency_frames.store(0, std::memory_order_relaxed);
 }
 
 void AudioStream::StretchWriteBlock(const float* block)

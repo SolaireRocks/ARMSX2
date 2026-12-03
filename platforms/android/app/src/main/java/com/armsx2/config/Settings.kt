@@ -290,6 +290,14 @@ data class AudioSettings(
      *  can't keep up even with NEON reverb; default off = full reverb. Applies
      *  live (read per-sample in MixCore). */
     val spu2LightweightMix: Boolean = false,
+    /** SPU2/Output/FastForwardMusic — while fast-forwarding, keep the music at normal speed and
+     *  pitch (SPU2/FFMusic): it is told apart from other sounds as the game plays, follows the
+     *  game's track changes, and rejoins the game's mix when fast-forward ends. Applies live. */
+    val audioFfNormalSpeedMusic: Boolean = true,
+    /** SPU2/Output/FastForwardMusicSfx — with [audioFfNormalSpeedMusic], also play the other
+     *  sounds while fast-forwarding, sped up with the picture (at [audioFastForwardVolume]).
+     *  Off: only the music plays. Applies live. */
+    val audioFfMusicSfx: Boolean = false,
 
     // ---- Microphone (emulated USB mic on port 0) ----
     /** The microphone a singing game is given: 0 = Off, 1 = Standard (one microphone),
@@ -1083,6 +1091,9 @@ data class Settings(
         put("SPU2/Output", "AndroidRecordingCompatible", "bool", audio.audioRecordingCompatible.toString())
         // Lightweight mix (skip reverb) — read live in MixCore via EmuConfig.SPU2.
         put("SPU2/Output", "LightweightMode", "bool", audio.spu2LightweightMix.toString())
+        // Normal-speed music during fast-forward — read live by SPU2/FFMusic via EmuConfig.SPU2.
+        put("SPU2/Output", "FastForwardMusic", "bool", audio.audioFfNormalSpeedMusic.toString())
+        put("SPU2/Output", "FastForwardMusicSfx", "bool", audio.audioFfMusicSfx.toString())
         // Patches / cheats (EmuCore). Reloaded by ApplySettings →
         // CheckForPatchConfigChanges; widescreen/no-interlacing take effect on
         // the next boot for most games.
@@ -1388,6 +1399,8 @@ data class Settings(
                 audioOpenSLES = boolAt("SPU2/Output/AndroidOpenSLES") ?: this.audio.audioOpenSLES,
                 audioRecordingCompatible = boolAt("SPU2/Output/AndroidRecordingCompatible") ?: this.audio.audioRecordingCompatible,
                 spu2LightweightMix = boolAt("SPU2/Output/LightweightMode") ?: this.audio.spu2LightweightMix,
+                audioFfNormalSpeedMusic = boolAt("SPU2/Output/FastForwardMusic") ?: this.audio.audioFfNormalSpeedMusic,
+                audioFfMusicSfx = boolAt("SPU2/Output/FastForwardMusicSfx") ?: this.audio.audioFfMusicSfx,
                 // ---- Microphone (USB1/singstar) — 0 = Off, 1 = Standard, 2 = SingStar ----
                 // With the microphone off (or Standard, for the second singer) the INI holds no device
                 // or level for it, so keep the saved choice rather than resetting it to the default.
@@ -2027,6 +2040,8 @@ data class Settings(
         put("audioOpenSLES", audio.audioOpenSLES)
         put("audioRecordingCompatible", audio.audioRecordingCompatible)
         put("spu2LightweightMix", audio.spu2LightweightMix)
+        put("audioFfNormalSpeedMusic", audio.audioFfNormalSpeedMusic)
+        put("audioFfMusicSfx", audio.audioFfMusicSfx)
         put("micType", audio.micType)
         put("micDevice1", audio.micDevice1)
         put("micLevel", audio.micLevel)
@@ -2393,6 +2408,8 @@ data class Settings(
                     audioOpenSLES = json.optBoolean("audioOpenSLES", def.audio.audioOpenSLES),
                     audioRecordingCompatible = json.optBoolean("audioRecordingCompatible", def.audio.audioRecordingCompatible),
                     spu2LightweightMix = json.optBoolean("spu2LightweightMix", def.audio.spu2LightweightMix),
+                    audioFfNormalSpeedMusic = json.optBoolean("audioFfNormalSpeedMusic", def.audio.audioFfNormalSpeedMusic),
+                    audioFfMusicSfx = json.optBoolean("audioFfMusicSfx", def.audio.audioFfMusicSfx),
                     micType = json.optInt("micType", def.audio.micType),
                     micDevice1 = json.optString("micDevice1", def.audio.micDevice1),
                     micLevel = json.optInt("micLevel", def.audio.micLevel),
@@ -2693,6 +2710,8 @@ data class Settings(
             if (current.audio.audioOpenSLES != base.audio.audioOpenSLES) j.put("audioOpenSLES", current.audio.audioOpenSLES)
             if (current.audio.audioRecordingCompatible != base.audio.audioRecordingCompatible) j.put("audioRecordingCompatible", current.audio.audioRecordingCompatible)
             if (current.audio.spu2LightweightMix != base.audio.spu2LightweightMix) j.put("spu2LightweightMix", current.audio.spu2LightweightMix)
+            if (current.audio.audioFfNormalSpeedMusic != base.audio.audioFfNormalSpeedMusic) j.put("audioFfNormalSpeedMusic", current.audio.audioFfNormalSpeedMusic)
+            if (current.audio.audioFfMusicSfx != base.audio.audioFfMusicSfx) j.put("audioFfMusicSfx", current.audio.audioFfMusicSfx)
             if (current.audio.micType != base.audio.micType) j.put("micType", current.audio.micType)
             if (current.audio.micDevice1 != base.audio.micDevice1) j.put("micDevice1", current.audio.micDevice1)
             if (current.audio.micLevel != base.audio.micLevel) j.put("micLevel", current.audio.micLevel)
@@ -2986,6 +3005,8 @@ data class Settings(
                 audioOpenSLES = if (overrides.has("audioOpenSLES")) overrides.getBoolean("audioOpenSLES") else base.audio.audioOpenSLES,
                 audioRecordingCompatible = if (overrides.has("audioRecordingCompatible")) overrides.getBoolean("audioRecordingCompatible") else base.audio.audioRecordingCompatible,
                 spu2LightweightMix = if (overrides.has("spu2LightweightMix")) overrides.getBoolean("spu2LightweightMix") else base.audio.spu2LightweightMix,
+                audioFfNormalSpeedMusic = if (overrides.has("audioFfNormalSpeedMusic")) overrides.getBoolean("audioFfNormalSpeedMusic") else base.audio.audioFfNormalSpeedMusic,
+                audioFfMusicSfx = if (overrides.has("audioFfMusicSfx")) overrides.getBoolean("audioFfMusicSfx") else base.audio.audioFfMusicSfx,
                 micType = if (overrides.has("micType")) overrides.getInt("micType") else base.audio.micType,
                 micDevice1 = if (overrides.has("micDevice1")) overrides.getString("micDevice1") else base.audio.micDevice1,
                 micLevel = if (overrides.has("micLevel")) overrides.getInt("micLevel") else base.audio.micLevel,

@@ -5,6 +5,7 @@
 #include "SPU2/defs.h"
 #include "SPU2/Debug.h"
 #include "SPU2/Dma.h"
+#include "SPU2/FFMusic.h"
 #include "Host/AudioStream.h"
 #include "Host.h"
 #include "MTGS.h"
@@ -176,6 +177,7 @@ void SPU2::CreateOutputStream()
 
 	SPU2::UpdateOutputVolume();
 	s_output_stream->SetNominalRate(GetNominalRate());
+	s_output_stream->SetOverlayMixer(&SPU2::FFMusic::MixOverlay);
 	s_output_stream->SetPaused(OutputShouldPause(VMManager::GetState() == VMState::Paused));
 }
 
@@ -215,6 +217,7 @@ void SPU2::SetFastForwardEngaged(bool engaged)
 	const bool changed = !s_frontend_reports_ff || s_fast_forward_engaged != engaged;
 	s_frontend_reports_ff = true;
 	s_fast_forward_engaged = engaged;
+	SPU2::FFMusic::SetEngaged(engaged);
 	if (changed && s_output_stream)
 	{
 		SPU2::SaveOutputVolume();
@@ -267,6 +270,8 @@ void SPU2::UpdateOutputVolume()
 	u32* const slot = ActiveVolumeSlot();
 	s_applied_volume_slot = slot;
 	s_output_stream->SetOutputVolume(s_output_muted ? 0 : *slot);
+	// The music played at normal speed during fast-forward keeps the normal-speed volume.
+	SPU2::FFMusic::SetMusicGain(s_output_muted ? 0.0f : static_cast<float>(s_standard_volume) / 100.0f);
 }
 
 void SPU2::SaveOutputVolume()
@@ -365,6 +370,8 @@ void SPU2::Reset(bool psxmode)
 {
 	InternalReset(psxmode);
 	UpdateSampleRate();
+	SPU2::FFMusic::Reset(false);
+	SPU2::FFMusic::Open(psxmode, GetConsoleSampleRate());
 }
 
 void SPU2::OnTargetSpeedChanged()
@@ -380,6 +387,13 @@ void SPU2::OnTargetSpeedChanged()
 	}
 
 	s_output_stream->SetNominalRate(GetNominalRate());
+
+	// A frontend that does not report fast-forward (the desktop app) has it when the limiter runs fast.
+	if (!s_frontend_reports_ff)
+	{
+		const LimiterModeType mode = VMManager::GetLimiterMode();
+		SPU2::FFMusic::SetEngaged(mode == LimiterModeType::Turbo || mode == LimiterModeType::Unlimited);
+	}
 
 	// The speed has already changed: save the playing volume back to the slot it came from,
 	// then switch to the slot for the new speed.
@@ -408,6 +422,8 @@ bool SPU2::Open()
 	InternalReset(false);
 
 	CreateOutputStream();
+	SPU2::FFMusic::Reset(false);
+	SPU2::FFMusic::Open(false, GetConsoleSampleRate());
 #ifdef PCSX2_DEVBUILD
 	WaveDump::Open();
 #endif
@@ -420,6 +436,8 @@ void SPU2::Close()
 	FileLog("[%10d] SPU2 Close\n", Cycles);
 
 	s_output_stream.reset();
+	// After the stream: its callback reads the music ring.
+	SPU2::FFMusic::Close();
 
 #ifdef PCSX2_DEVBUILD
 	WaveDump::Close();
@@ -660,5 +678,6 @@ __forceinline void spu2Output(StereoOut32 out)
 		}
 
 		s_output_stream->WriteChunk(s_current_chunk.data());
+		SPU2::FFMusic::OnChunkWritten();
 	}
 }

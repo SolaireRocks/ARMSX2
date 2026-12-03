@@ -5,10 +5,13 @@
 #include "common/ARCADE.h"
 #include "SPU2/Debug.h"
 #include "SPU2/defs.h"
+#include "SPU2/FFMusic.h"
 #include "SPU2/spu2.h"
 #include "SPU2/interpolate_table.h"
 
 #include "common/Assertions.h"
+
+#include <utility>
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -485,7 +488,10 @@ static __forceinline bool MixVoice(uint coreidx, uint voiceidx, const IrqWatch& 
 	return playing;
 }
 
-static __forceinline void MixCoreVoices(VoiceMixSet& dest, const uint coreidx, const IrqWatch& irq)
+// With Music, the voices in music_mask are also summed into music: the music part of the mix, for normal-speed music
+// during fast-forward (FFMusic).
+template <bool Music>
+static __forceinline void MixCoreVoices(VoiceMixSet& dest, const uint coreidx, const IrqWatch& irq, VoiceMixSet* music = nullptr, u32 music_mask = 0)
 {
 	V_Core& thiscore(Cores[coreidx]);
 
@@ -497,6 +503,8 @@ static __forceinline void MixCoreVoices(VoiceMixSet& dest, const uint coreidx, c
 	// Bit-identical to the scalar version below.
 	int32x2_t dry = vld1_s32(&dest.Dry.Left);
 	int32x2_t wet = vld1_s32(&dest.Wet.Left);
+	[[maybe_unused]] int32x2_t mdry = vdup_n_s32(0);
+	[[maybe_unused]] int32x2_t mwet = vdup_n_s32(0);
 	for (uint voiceidx = 0; voiceidx < V_Core::NumVoices; ++voiceidx)
 	{
 		StereoOut32 VVal;
@@ -504,11 +512,26 @@ static __forceinline void MixCoreVoices(VoiceMixSet& dest, const uint coreidx, c
 			continue;
 		const int32x2_t lr = vld1_s32(&VVal.Left);
 		const V_VoiceGates& gate = thiscore.VoiceGates[voiceidx];
-		dry = vadd_s32(dry, vand_s32(lr, vld1_s32(&gate.DryL)));
-		wet = vadd_s32(wet, vand_s32(lr, vld1_s32(&gate.WetL)));
+		const int32x2_t gdry = vand_s32(lr, vld1_s32(&gate.DryL));
+		const int32x2_t gwet = vand_s32(lr, vld1_s32(&gate.WetL));
+		dry = vadd_s32(dry, gdry);
+		wet = vadd_s32(wet, gwet);
+		if constexpr (Music)
+		{
+			if ((music_mask >> voiceidx) & 1)
+			{
+				mdry = vadd_s32(mdry, gdry);
+				mwet = vadd_s32(mwet, gwet);
+			}
+		}
 	}
 	vst1_s32(&dest.Dry.Left, dry);
 	vst1_s32(&dest.Wet.Left, wet);
+	if constexpr (Music)
+	{
+		vst1_s32(&music->Dry.Left, mdry);
+		vst1_s32(&music->Wet.Left, mwet);
+	}
 #else
 	for (uint voiceidx = 0; voiceidx < V_Core::NumVoices; ++voiceidx)
 	{
@@ -522,8 +545,45 @@ static __forceinline void MixCoreVoices(VoiceMixSet& dest, const uint coreidx, c
 		dest.Dry.Right += VVal.Right & thiscore.VoiceGates[voiceidx].DryR;
 		dest.Wet.Left += VVal.Left & thiscore.VoiceGates[voiceidx].WetL;
 		dest.Wet.Right += VVal.Right & thiscore.VoiceGates[voiceidx].WetR;
+
+		if constexpr (Music)
+		{
+			if ((music_mask >> voiceidx) & 1)
+			{
+				music->Dry.Left += VVal.Left & thiscore.VoiceGates[voiceidx].DryL;
+				music->Dry.Right += VVal.Right & thiscore.VoiceGates[voiceidx].DryR;
+				music->Wet.Left += VVal.Left & thiscore.VoiceGates[voiceidx].WetL;
+				music->Wet.Right += VVal.Right & thiscore.VoiceGates[voiceidx].WetR;
+			}
+		}
 	}
 #endif
+}
+
+// MixCore for the music part alone: the same gates and volumes, and the core's reverb run on a copy of its own (FFMusic).
+// Nothing here touches SPU2 RAM or raises IRQs, so the game sees exactly what it did before.
+static __forceinline StereoOut32 MixMusicCore(const uint coreidx, const VoiceMixSet& inVoices, const StereoOut32& Input, const StereoOut32& Ext)
+{
+	const V_Core& thiscore(Cores[coreidx]);
+	const VoiceMixSet Voices(clamp_mix(inVoices.Dry), clamp_mix(inVoices.Wet));
+
+	StereoOut32 TD(Input.Left & thiscore.DryGate.InpL, Input.Right & thiscore.DryGate.InpR);
+	TD.Left += Voices.Dry.Left & thiscore.DryGate.SndL;
+	TD.Right += Voices.Dry.Right & thiscore.DryGate.SndR;
+	TD.Left += Ext.Left & thiscore.DryGate.ExtL;
+	TD.Right += Ext.Right & thiscore.DryGate.ExtR;
+
+	StereoOut32 TW(Input.Left & thiscore.WetGate.InpL, Input.Right & thiscore.WetGate.InpR);
+	TW.Left += Voices.Wet.Left & thiscore.WetGate.SndL;
+	TW.Right += Voices.Wet.Right & thiscore.WetGate.SndR;
+	TW.Left += Ext.Left & thiscore.WetGate.ExtL;
+	TW.Right += Ext.Right & thiscore.WetGate.ExtR;
+
+	if (EmuConfig.SPU2.LightweightMode)
+		return TD + TW;
+
+	const StereoOut32 RV = SPU2::FFMusic::ShadowReverb(coreidx, TW);
+	return TD + ApplyVolume(RV, thiscore.FxVol);
 }
 
 static __forceinline StereoOut32 MixCore(const uint coreidx, const VoiceMixSet& inVoices, const StereoOut32& Input, const StereoOut32& Ext, const IrqWatch& irq)
@@ -653,8 +713,18 @@ void spu2Mix()
 	VoiceMixSet VoiceData[2] = {{StereoOut32(), StereoOut32()}, {StereoOut32(), StereoOut32()}}; // mixed voice data for each core.
 
 	const IrqWatch irq;
-	MixCoreVoices(VoiceData[0], 0, irq);
-	MixCoreVoices(VoiceData[1], 1, irq);
+	const bool music_split = SPU2::FFMusic::BeginSample();
+	VoiceMixSet MusicData[2] = {{StereoOut32(), StereoOut32()}, {StereoOut32(), StereoOut32()}};
+	if (music_split) [[unlikely]]
+	{
+		MixCoreVoices<true>(VoiceData[0], 0, irq, &MusicData[0], SPU2::FFMusic::g_music_mask[0]);
+		MixCoreVoices<true>(VoiceData[1], 1, irq, &MusicData[1], SPU2::FFMusic::g_music_mask[1]);
+	}
+	else
+	{
+		MixCoreVoices<false>(VoiceData[0], 0, irq);
+		MixCoreVoices<false>(VoiceData[1], 1, irq);
+	}
 
 	StereoOut32 Ext(MixCore(0, VoiceData[0], InputData[0], StereoOut32::Empty, irq));
 
@@ -707,6 +777,29 @@ void spu2Mix()
 		const s32 tmp = Out.Left;
 		Out.Left = Out.Right;
 		Out.Right = tmp;
+	}
+
+	if (music_split) [[unlikely]]
+	{
+		// The same path again for the music alone: core 0 into core 1's external input, then core 1's master volume.
+		const bool streams = SPU2::FFMusic::StreamsAreMusic();
+		StereoOut32 MusicExt = MixMusicCore(0, MusicData[0], streams ? InputData[0] : StereoOut32::Empty, StereoOut32::Empty);
+		if ((!Arcade::IsActive() && (PlayMode & 4)) || (Cores[0].Mute != 0))
+			MusicExt = StereoOut32::Empty;
+		else
+			MusicExt = ApplyVolume(clamp_mix(MusicExt), Cores[0].MasterVol);
+		MusicExt = ApplyVolume(MusicExt, Cores[1].ExtVol);
+
+		StereoOut32 MusicOut = MixMusicCore(1, MusicData[1], streams ? InputData[1] : StereoOut32::Empty, MusicExt);
+		if (PlayMode & 8)
+			MusicOut = StereoOut32::Empty;
+		else
+			MusicOut = ApplyVolume(clamp_mix(MusicOut), Cores[1].MasterVol);
+
+		if (SPU2::IsSwapChannels())
+			std::swap(MusicOut.Left, MusicOut.Right);
+
+		Out = SPU2::FFMusic::Produce(Out, MusicOut);
 	}
 
 	spu2Output(Out);

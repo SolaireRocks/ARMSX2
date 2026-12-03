@@ -1282,6 +1282,10 @@ struct Pcsx2Config
 		bool OutputMuted = false;
 		// Low-end Android lever: skip the SPU2 reverb pipeline in MixCore. Off by default.
 		bool LightweightMode = false;
+		// While fast-forwarding, play the music at normal speed (SPU2/FFMusic).
+		bool FastForwardMusic = true;
+		// With FastForwardMusic, also play the other sounds, sped up with the game. Off: only the music plays.
+		bool FastForwardMusicSfx = false;
 
 		AudioBackend Backend = DEFAULT_BACKEND;
 		SPU2SyncMode SyncMode = DEFAULT_SYNC_MODE;

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "SPU2/defs.h"
+#include "SPU2/FFMusic.h"
 #include "SPU2/spu2.h" // hopefully temporary, until I resolve lClocks depdendency
 #include "IopMem.h"
 
@@ -190,6 +191,9 @@ s32 SPU2Savestate::ThawIt(DataBlock& spud)
 				Cores[c].Voices[v].SBuffer = pcm_cache_data[cacheIdx].Sampledata;
 			}
 		}
+
+		// The music being played at normal speed belongs to the state left behind.
+		SPU2::FFMusic::Reset(true);
 	}
 	return 0;
 }

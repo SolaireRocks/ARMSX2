@@ -85,6 +85,12 @@ public:
 
 	void SetOutputVolume(u32 volume);
 
+	/// Mixes something more into every buffer the device asks for, after the volume: the frames just read, the frame
+	/// count, the channels per frame, the frames left in the ring and the input frames still queued for the stretch
+	/// worker. Called on the device's audio thread.
+	using OverlayMixer = void (*)(SampleType* samples, u32 num_frames, u32 channels, u32 buffered_frames, u32 pending_frames);
+	void SetOverlayMixer(OverlayMixer mixer) { m_overlay_mixer.store(mixer, std::memory_order_release); }
+
 	/// Hands one chunk (CHUNK_SIZE stereo frames) to the stream. Without stretching or expansion it is copied into the
 	/// ring at once. With either, it is queued for the stretch worker thread, which does the expansion and the
 	/// time stretching and then writes the ring; this call only copies the chunk. Call it from one thread at a time.
@@ -197,6 +203,9 @@ private:
 
 	std::atomic<u32> m_rpos{0};
 	std::atomic<u32> m_wpos{0};
+	std::atomic<OverlayMixer> m_overlay_mixer{nullptr};
+	// Frames SoundTouch holds back before its first output, for the overlay's sense of what is playing now.
+	std::atomic<u32> m_stretch_latency_frames{0};
 
 	std::unique_ptr<soundtouch::SoundTouch> m_soundtouch;
 

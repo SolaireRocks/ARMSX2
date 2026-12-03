@@ -10,6 +10,7 @@
 #include <limits.h>
 #include "Config.h"
 #include "GS/GS.h"
+#include "SPU2/FFMusic.h"
 
 // the BP doesn't advance and returns -1 if there is no data to be read
 alignas(16) tIPU_cmd ipu_cmd;
@@ -468,6 +469,9 @@ __fi void IPUCMD_WRITE(u32 val)
 	ipuRegs.ctrl.SCD = 0;
 	ipu_cmd.clear();
 	ipu_cmd.current = val;
+
+	// An FMV is playing: its streamed sound goes with the picture during fast-forward.
+	SPU2::FFMusic::NoteFmvActivity();
 
 	switch (ipu_cmd.CMD)
 	{

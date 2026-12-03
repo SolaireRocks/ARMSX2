@@ -55,6 +55,7 @@ internal val SETTINGS_CATEGORY_FIELDS: Map<SettingsCategory, List<String>> = map
         "audioBufferMs", "audioFastForwardVolume", "audioMuted", "audioOpenSLES",
         "audioOutputLatencyMs", "audioRecordingCompatible", "audioSwapChannels", "audioTimeStretch",
         "audioUnlimitedVolume", "audioVolume", "spu2LightweightMix", "spu2NeonReverb",
+        "audioFfNormalSpeedMusic", "audioFfMusicSfx",
     ),
     // NetworkTab.kt
     SettingsCategory.Network to listOf(

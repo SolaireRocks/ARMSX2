@@ -1507,6 +1507,8 @@ void Pcsx2Config::SPU2Options::LoadSave(SettingsWrapper& wrap)
 		SettingsWrapEntry(UnlimitedVolume);
 		SettingsWrapEntry(OutputMuted);
 		SettingsWrapEntry(LightweightMode);
+		SettingsWrapEntry(FastForwardMusic);
+		SettingsWrapEntry(FastForwardMusicSfx);
 		SettingsWrapParsedEnum(Backend, "Backend", &AudioStream::ParseBackendName, &AudioStream::GetBackendName);
 		SettingsWrapParsedEnum(SyncMode, "SyncMode", &ParseSyncMode, &GetSyncModeName);
 		SettingsWrapEntry(DriverName);
@@ -1528,6 +1530,8 @@ bool Pcsx2Config::SPU2Options::operator==(const SPU2Options& right) const
 		   OpEqu(UnlimitedVolume) &&
 		   OpEqu(OutputMuted) &&
 		   OpEqu(LightweightMode) &&
+		   OpEqu(FastForwardMusic) &&
+		   OpEqu(FastForwardMusicSfx) &&
 		   OpEqu(Backend) &&
 		   OpEqu(StreamParameters) &&
 		   OpEqu(DriverName) &&

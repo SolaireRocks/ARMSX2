@@ -119,6 +119,22 @@ fun AudioTab(state: MutableState<Settings>) {
             field = "audioFastForwardVolume",
         )
         SettingsDivider()
+        ToggleRow(
+            str("audio.ffMusic.label"),
+            s.audio.audioFfNormalSpeedMusic,
+            description = str("audio.ffMusic.description"),
+            field = "audioFfNormalSpeedMusic",
+        ) { apply(s.copy(audio = s.audio.copy(audioFfNormalSpeedMusic = it))) }
+        if (s.audio.audioFfNormalSpeedMusic) {
+            SettingsDivider()
+            ToggleRow(
+                str("audio.ffMusicSfx.label"),
+                s.audio.audioFfMusicSfx,
+                description = str("audio.ffMusicSfx.description"),
+                field = "audioFfMusicSfx",
+            ) { apply(s.copy(audio = s.audio.copy(audioFfMusicSfx = it))) }
+        }
+        SettingsDivider()
         IntSliderRow(
             label = str("audio.unlimitedVolume.label"),
             value = s.audio.audioUnlimitedVolume.coerceIn(0, 100),
