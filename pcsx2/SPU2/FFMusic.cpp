@@ -288,14 +288,16 @@ namespace
 		if (s_ring.load(std::memory_order_relaxed))
 			return true;
 
-		try
+		// Built without exceptions on Android: allocations that fail return null instead of throwing.
+		s_ring_storage.reset(new (std::nothrow) s16[RING_FRAMES * 2]());
+		s_feat_storage.reset(new (std::nothrow) float[FEAT_COUNT * 2]());
+		bool ok = s_ring_storage && s_feat_storage;
+		for (ShadowRevb& r : s_revb)
 		{
-			s_ring_storage = std::make_unique<s16[]>(RING_FRAMES * 2);
-			s_feat_storage = std::make_unique<float[]>(FEAT_COUNT * 2);
-			for (ShadowRevb& r : s_revb)
-				r.mem = std::make_unique<s16[]>(0x100000);
+			r.mem.reset(new (std::nothrow) s16[0x100000]());
+			ok = ok && r.mem;
 		}
-		catch (const std::bad_alloc&)
+		if (!ok)
 		{
 			Console.Error("(FFMusic) Not enough memory for normal-speed music; it stays off.");
 			s_ring_storage.reset();
