@@ -132,6 +132,35 @@ fun AppTab() {
             }
         }
 
+        // Save logs: the emulator log, crash evidence and Android's traces in one zip in Downloads,
+        // for looking into a crash without sending a report anywhere.
+        Surface(
+            onClick = { com.armsx2.ui.bugreport.saveLogs(appContext) },
+            modifier = Modifier.fillMaxWidth().controllerFocusable(
+                "app.saveLogs", RoundedCornerShape(20.dp),
+                onConfirm = { com.armsx2.ui.bugreport.saveLogs(appContext) },
+                ps2Label = str("bugreport.saveLogs"),
+            ),
+            shape = RoundedCornerShape(20.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.46f)),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(str("bugreport.saveLogs"), style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        str("bugreport.saveLogs.detail"),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Text("›", color = MaterialTheme.colorScheme.primary, fontSize = 26.sp)
+            }
+        }
+
         // Theme picker. NOT a SegmentedRow: that's a fixed-width Box, so eleven options would
         // squeeze into unreadable slivers — this wraps instead. Driven straight off the enum so
         // adding a colour needs no index bookkeeping; the old version mapped index<->mode by hand

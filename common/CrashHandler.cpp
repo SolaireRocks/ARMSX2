@@ -212,7 +212,7 @@ namespace CrashHandler
 		struct sigaction action;
 		bool known;
 	};
-	static PreviousAction s_previous[3] = {};
+	static PreviousAction s_previous[4] = {};
 
 	// The thread that last put an old action back. If that thread comes back
 	// here, the action we put back led here again (a handler of ours installed
@@ -221,7 +221,7 @@ namespace CrashHandler
 
 	static int Slot(int signal)
 	{
-		return signal == SIGSEGV ? 0 : signal == SIGBUS ? 1 : signal == SIGILL ? 2 : -1;
+		return signal == SIGSEGV ? 0 : signal == SIGBUS ? 1 : signal == SIGILL ? 2 : signal == SIGABRT ? 3 : -1;
 	}
 
 	static long CurrentThreadId()

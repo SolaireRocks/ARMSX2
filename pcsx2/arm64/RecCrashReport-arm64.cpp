@@ -25,6 +25,7 @@
 #include <cstring>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -162,6 +163,7 @@ namespace RecCrashReport
 				case SIGILL: return "SIGILL";
 				case SIGFPE: return "SIGFPE";
 				case SIGTRAP: return "SIGTRAP";
+				case SIGABRT: return "SIGABRT";
 				default: return nullptr;
 				// clang-format on
 			}
@@ -753,6 +755,97 @@ namespace RecCrashReport
 			WriteRegisters(r, sink, context);
 	}
 
+	// Reads this process's own memory without faulting: process_vm_readv fails
+	// with EFAULT where a plain load would raise a second signal. A kernel or
+	// seccomp filter that refuses the call just ends the walk.
+	static bool ReadOwnMemory(uptr address, void* out, size_t size)
+	{
+		struct iovec local = {out, size};
+		struct iovec remote = {reinterpret_cast<void*>(address), size};
+		return syscall(SYS_process_vm_readv, getpid(), &local, 1, &remote, 1, 0) == static_cast<long>(size);
+	}
+
+	// The callers, by the chain of AArch64 frame records ({previous x29, return
+	// address}) starting at x29. Recompiled code may use x29 for something else
+	// or keep no frame record, so the walk stops at the first record that is
+	// unreadable, misaligned, below sp, or does not move up the stack; what it
+	// found up to there is still written. Return addresses are the instruction
+	// after the call: subtract 4 before giving one to addr2line. A module's
+	// build id is written the first time it appears.
+	static void WriteBacktrace(const Report& r, const Layout& layout, Sink sink, void* context)
+	{
+		if (!r.have_host_registers)
+			return;
+
+		static constexpr u32 kMaxFrames = 48;
+		static constexpr uptr kMaxStackSpan = 16 * 1024 * 1024;
+		static constexpr u32 kMaxNamed = 8;
+
+		Line line(sink, context);
+		line.Str("  backtrace (frame records from x29):").End();
+
+		char named[kMaxNamed][ModuleMap::kNameSize];
+		u32 named_count = 0;
+		const uptr sp = static_cast<uptr>(r.sp);
+		uptr fp = static_cast<uptr>(r.x[29]);
+		u32 frames = 0;
+		for (; frames < kMaxFrames; frames++)
+		{
+			if (fp == 0 || (fp & 7) != 0 || fp < sp || fp - sp > kMaxStackSpan)
+				break;
+			u64 record[2];
+			if (!ReadOwnMemory(fp, record, sizeof(record)))
+				break;
+			const uptr ret = StripPointerAuth(static_cast<uptr>(record[1]));
+			if (ret == 0)
+				break;
+
+			line.Str("    #");
+			if (frames < 10)
+				line.Str("0");
+			line.Dec(frames).Str(" 0x").Hex(ret, 16).Str(": ");
+			const Where w = Classify(layout, ret);
+			ModuleMap::Hit hit;
+			if (const char* region = RegionName(w.area))
+			{
+				line.Str(region).Str(" +0x").Hex(w.region_offset, 8);
+			}
+			else if (ModuleMap::Find(ret, &hit))
+			{
+				line.Str(hit.name).Str("+0x").HexMin(hit.offset);
+				bool seen = false;
+				for (u32 i = 0; i < named_count && !seen; i++)
+					seen = std::strncmp(named[i], hit.name, ModuleMap::kNameSize) == 0;
+				if (!seen && named_count < kMaxNamed)
+				{
+					std::memcpy(named[named_count++], hit.name, ModuleMap::kNameSize);
+					if (hit.build_id_size)
+					{
+						line.Str(" (build-id ");
+						for (u32 i = 0; i < hit.build_id_size && i < ModuleMap::kMaxBuildIdSize; i++)
+							line.Hex(hit.build_id[i], 2);
+						line.Str(")");
+					}
+				}
+			}
+			else
+			{
+				line.Str("unknown");
+			}
+			line.End();
+
+			const uptr next = static_cast<uptr>(record[0]);
+			if (next <= fp || next - fp > kMaxStackSpan)
+			{
+				frames++;
+				break;
+			}
+			fp = next;
+		}
+		if (frames == 0)
+			line.Str("    (no frame record at x29 0x").Hex(r.x[29], 16).Str(")").End();
+	}
+
 	static void WriteLast(Sink sink, void* context)
 	{
 		Line(sink, context).Str("Aborting application.").End();
@@ -910,10 +1003,12 @@ namespace RecCrashReport
 		// If the block lookup faults, the first lines are in the log already.
 		Report report;
 		Budget budget{WriteToFd, context, kMaxReportBytes};
-		CaptureHead(signal, siginfo, ucontext, CurrentLayout(), &report);
+		const Layout layout = CurrentLayout();
+		CaptureHead(signal, siginfo, ucontext, layout, &report);
 		WriteHead(report, BudgetSink, &budget);
 		CaptureRest(&report);
 		WriteRest(report, BudgetSink, &budget);
+		WriteBacktrace(report, layout, BudgetSink, &budget);
 		WriteLast(WriteToFd, context);
 	}
 

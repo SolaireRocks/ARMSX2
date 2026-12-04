@@ -96,7 +96,11 @@ fun MyReportsModal(onClose: () -> Unit) {
             Spacer(Modifier.height(8.dp))
         }
         Spacer(Modifier.height(6.dp))
-        Buttons(FlowButtonSpec(str("bugreport.action.close"), "$layer.close", primary = true, onClick = onClose))
+        val context = LocalContext.current
+        Buttons(
+            FlowButtonSpec(str("bugreport.saveLogs"), "$layer.saveLogs") { saveLogs(context) },
+            FlowButtonSpec(str("bugreport.action.close"), "$layer.close", primary = true, onClick = onClose),
+        )
     }
 }
 

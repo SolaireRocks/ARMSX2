@@ -109,6 +109,25 @@ object ExitInfo {
         }.getOrNull()
     }
 
+    /**
+     * Calls [block] with each of the [max] newest native-crash tombstones and ANR traces the system
+     * still keeps for this app, newest first, whatever the crash marker said. The stream is closed
+     * after [block] returns. Nothing below API 30.
+     */
+    fun forEachTrace(context: Context, max: Int, block: (ExitRecord, InputStream) -> Unit) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        val infos = runCatching {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            am.getHistoricalProcessExitReasons(context.packageName, 0, 32)
+                .filter { it.reason == REASON_CRASH_NATIVE || it.reason == REASON_ANR }
+                .take(max)
+        }.getOrDefault(emptyList())
+        for (info in infos) {
+            val stream = runCatching { info.traceInputStream }.getOrNull() ?: continue
+            stream.use { block(info.toRecord(), it) }
+        }
+    }
+
     /** The records as the text file that goes in the report. */
     fun format(records: List<ExitRecord>, markedPid: Int = 0): String = buildString {
         if (records.isEmpty()) {

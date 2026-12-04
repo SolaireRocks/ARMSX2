@@ -508,7 +508,11 @@ namespace PageFaultHandler
 #ifdef ARCH_ARM64
 // An illegal instruction is never ours to fix up, so there is no page fault
 // handling to try: the reporter writes its post-mortem, and the crash handler
-// hands the signal back to whoever had it before us.
+// hands the signal back to whoever had it before us. On Android abort() (a
+// failed release assert, std::terminate, an allocation that failed under
+// -fno-exceptions) comes here too, so the log gets the same post-mortem and
+// backtrace; the crash handler then sends SIGABRT again to debuggerd's handler,
+// which writes the tombstone and its abort message.
 void PageFaultHandler::IllegalInstructionHandler(int sig, siginfo_t* info, void* ctx)
 {
 	if (const UnhandledFaultReporter reporter = s_unhandled_fault_reporter.load(std::memory_order_acquire))
@@ -700,6 +704,15 @@ bool PageFaultHandler::Install(Error* error)
 		return false;
 	}
 	CrashHandler::RecordReplacedHandler(SIGILL, replaced);
+
+#ifdef __ANDROID__
+	if (sigaction(SIGABRT, &ill, &replaced) != 0)
+	{
+		Error::SetErrno(error, "sigaction() for SIGABRT failed: ", errno);
+		return false;
+	}
+	CrashHandler::RecordReplacedHandler(SIGABRT, replaced);
+#endif
 #endif
 
 #if defined(__linux__)

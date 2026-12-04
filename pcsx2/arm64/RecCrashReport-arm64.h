@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 // What the process writes to the log when it takes a SIGSEGV or SIGBUS that
-// nothing handles (PageFaultHandler gave up on it), or a SIGILL, before the
+// nothing handles (PageFaultHandler gave up on it), a SIGILL, or (on Android)
+// a SIGABRT, before the
 // signal kills it: the signal, the thread, where the host pc is (which recompiler's code,
 // and which part of it), the recompiled block it is in, the host registers,
 // and for EE or IOP code the guest registers and the block's guest code.
@@ -51,6 +52,14 @@
 //   EE code at the block:
 //     00123450  27bdfff0
 //     (up to 16 words; ???????? for a word with no memory behind it)
+//   backtrace (frame records from x29):
+//     #00 0x0000007a1b2c3d44: libemucore.so+0x1c3d44 (build-id <hex>)
+//     #01 0x0000000111d00080: EE recompiler +0x00000080
+//     (up to 48 frames; a module's build id on its first frame only; "unknown"
+//     for an address in no known module; the walk stops at the first frame
+//     record it cannot trust, and with none at all the line under the header
+//     reads "(no frame record at x29 0x...)". Written by OnUnhandledFault
+//     only, after everything above; Write() leaves it out.)
 // Aborting application.
 //
 // The report is at most 16 KiB (kMaxReportBytes); its parts are bounded well

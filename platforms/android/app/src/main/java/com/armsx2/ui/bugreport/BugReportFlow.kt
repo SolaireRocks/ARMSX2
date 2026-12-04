@@ -715,6 +715,8 @@ fun CrashReportPrompt() {
         Spacer(Modifier.height(14.dp))
         Buttons(
             FlowButtonSpec(str("bugreport.action.notNow"), "$layer.later", onClick = notNow),
+            // Keeps the prompt up: the user may still want to send it.
+            FlowButtonSpec(str("bugreport.saveLogs"), "$layer.saveLogs") { saveLogs(context) },
             FlowButtonSpec(str("bugreport.action.sendReport"), "$layer.send", primary = true) {
                 // Only forgotten once the flow has really opened; if another report is open, the prompt stays.
                 if (BugReportFlow.openForCrash(pending)) BugReport.pendingCrash = null

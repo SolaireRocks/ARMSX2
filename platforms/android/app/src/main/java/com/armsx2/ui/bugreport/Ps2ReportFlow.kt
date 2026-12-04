@@ -96,6 +96,11 @@ internal fun Ps2ReportFlow(controller: Ps2Controller, inGame: Boolean) {
             I18n.get("bugreport.crash.title") + "\n" + message,
             listOf(
                 Ps2Option(I18n.get("bugreport.action.sendReport")) { if (BugReportFlow.openForCrash(pending)) BugReport.pendingCrash = null },
+                // The evidence stays in My reports either way.
+                Ps2Option(I18n.get("bugreport.saveLogs")) {
+                    BugReport.pendingCrash = null
+                    saveLogs(context)
+                },
                 Ps2Option(I18n.get("bugreport.action.notNow")) { notNow() },
             ),
             focus = 0, onDismiss = notNow,
@@ -389,8 +394,9 @@ private fun workingPage(controller: Ps2Controller, context: android.content.Cont
 private fun myReports(controller: Ps2Controller, context: android.content.Context, scope: kotlinx.coroutines.CoroutineScope, onClose: () -> Unit): Ps2Node.Folder =
     Ps2Node.Folder(MINE_KEY, I18n.get("bugreport.myReports.title"), layout = Ps2Layout.ROWS, live = true, onClose = onClose) {
         val entries = BugReport.history.list()
-        if (entries.isEmpty()) return@Folder listOf(Ps2Node.Line("report.mine.empty", I18n.get("bugreport.myReports.empty"), Ps2LineStyle.DIM))
-        entries.map { entry ->
+        val save = Ps2Node.Action("report.mine.saveLogs", I18n.get("bugreport.saveLogs")) { saveLogs(context) }
+        if (entries.isEmpty()) return@Folder listOf(save, Ps2Node.Line("report.mine.empty", I18n.get("bugreport.myReports.empty"), Ps2LineStyle.DIM))
+        listOf<Ps2Node>(save) + entries.map { entry ->
             val live = BugReport.progress[entry.localId]
             val code = entry.code.ifEmpty { live?.code.orEmpty() }
             val shownCode = code.takeIf { it.isNotEmpty() }?.let { c -> ReportCode.normalize(c)?.let(ReportCode::format) ?: c }
